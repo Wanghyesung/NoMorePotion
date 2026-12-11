@@ -9,7 +9,7 @@ using UnityEngine;
        ① 범주별 자기 시간(스크립트 · 렌더링 · 물리 …) ② 마커별 비용 ③ GC.Alloc 이 어느 코드 밑에서 났는지
        ④ 메모리 · 드로우콜 카운터 ⑤ 프레임마다 가장 비싼 마커 셋 을 모은다
        준비 구간(첫 메모리 조사 전)과 조사 프레임(StudioPerf.Census)은 그래프엔 남기고 통계에서 뺀다
-       측정 · 개발 도구(프로파일러 · Unity CLI 연결 표시)의 시간과 할당은 따로 세고 프레임 · GC 숫자에서 뺀다 — 출시 빌드엔 없다
+       측정 · 개발 도구(프로파일러 · 개발용 연결 표시 — 스튜디오는 Unity CLI)의 시간과 할당은 따로 세고 프레임 · GC 숫자에서 뺀다 — 출시 빌드엔 없다
        마커 이름은 "Assembly-CSharp.dll!::DinoGame.Update() [Invoke]" → "DinoGame.Update()" 로 줄여 보인다
        에디터 전용 — 매 프레임 도는 코드가 아니다 (진단이 끝난 뒤 한 번 훑는다)
  *///////////////////////////////////////////
@@ -311,6 +311,9 @@ public sealed class StudioPerfAnalyzer
                 // 자식까지 통째로 — GC 칸은 자식 할당을 포함한 값이다
                 m_fFrameToolMs += _refView.GetItemColumnDataAsFloat(iChild, HierarchyFrameDataView.columnTotalTime);
                 m_fFrameToolGc += _refView.GetItemColumnDataAsFloat(iChild, HierarchyFrameDataView.columnGcMemory);
+                if (m_bFrameCensus == false && HasCensus(_refView, iChild, _iDepth + 1) == true)
+                    m_bFrameCensus = true;
+
                 continue;
             }
 
@@ -429,6 +432,26 @@ public sealed class StudioPerfAnalyzer
     }
 
     // 깊이마다 목록 하나 — 재귀가 같은 목록을 덮어쓰지 않게
+    // 시작 조사는 StudioPerfCapture.Update(도구 마커) 안에서 돈다 — 도구 마커는 들어가 보지 않으니 조사 마커만 따로 찾는다
+    private bool HasCensus(HierarchyFrameDataView _refView, int _iId, int _iDepth)
+    {
+        List<int> listChild = ChildList(_iDepth);
+        _refView.GetItemChildren(_iId, listChild);
+        for (int i = 0; i < listChild.Count; ++i)
+        {
+            if (_refView.GetItemName(listChild[i]) == StudioPerfCensus.MARKER_NAME)
+                return true;
+        }
+
+        for (int i = 0; i < listChild.Count; ++i)
+        {
+            if (HasCensus(_refView, listChild[i], _iDepth + 1) == true)
+                return true;
+        }
+
+        return false;
+    }
+
     private List<int> ChildList(int _iDepth)
     {
         while (m_listChildPool.Count <= _iDepth)

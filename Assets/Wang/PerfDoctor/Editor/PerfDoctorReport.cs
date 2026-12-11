@@ -40,7 +40,7 @@ public sealed class PerfDoctorReport
 /*///////////////////////////////////////////
             PerfDoctorSummary
 기능 : 한눈에 보는 숫자 (준비 구간 · 조사 프레임 뺀 것)
-       ToolMsAvg · ToolGcAvgBytes = 측정 · 개발 도구(프로파일러 · Unity CLI 연결 표시)가 쓴 몫 — 프레임 · GC 숫자에서 이미 뺐다
+       ToolMsAvg · ToolGcAvgBytes = 측정 · 개발 도구(프로파일러 · 개발용 연결 표시)가 쓴 몫 — 프레임 · GC 숫자에서 이미 뺐다
        Objects* = 게임 오브젝트 수 (분석 구간의 처음 · 가운데 · 끝)
  *///////////////////////////////////////////
 

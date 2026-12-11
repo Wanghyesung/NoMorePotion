@@ -37,6 +37,19 @@ public static class PerfDoctorEnv
         StudioPerfDoctorWindow.Open();
     }
 
+    // 진단이 끝나면 HTML 보고서 페이지만 브라우저로 연다 — 실패해서 페이지가 없으면 창에 이유를 보인다
+    public static void ShowResult(string _strJsonPath)
+    {
+        string strHtml = Path.ChangeExtension(_strJsonPath, ".html");
+        if (File.Exists(strHtml) == true)
+        {
+            EditorUtility.OpenWithDefaultApp(strHtml);
+            return;
+        }
+
+        StudioPerfDoctorWindow.ShowReport(_strJsonPath);
+    }
+
     public static string Stamp()
     {
         return DateTime.Now.ToString("yyyyMMdd-HHmmss");

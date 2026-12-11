@@ -197,7 +197,7 @@ public static class StudioPerfDoctor
         Debug.Log($"[성능 진단] {strSummary}\n  → {PerfDoctorEnv.Relative(strOut)}\n  → {_refReport.HtmlPath}");
 
         if (Application.isBatchMode == false)
-            StudioPerfDoctorWindow.ShowReport(strOut);
+            PerfDoctorEnv.ShowResult(strOut);
 
         return new PerfDoctorResult { Pass = refSum.Critical == 0, Summary = strSummary, Output = PerfDoctorEnv.Relative(strOut) };
     }
@@ -289,7 +289,7 @@ public static class StudioPerfDoctor
         PerfDoctorEnv.Write(_strOut, JsonUtility.ToJson(refReport));
         Debug.LogError($"[성능 진단] {_strSummary}");
         if (Application.isBatchMode == false)
-            StudioPerfDoctorWindow.ShowReport(_strOut);
+            PerfDoctorEnv.ShowResult(_strOut);
 
         return new PerfDoctorResult { Pass = false, Summary = _strSummary, Output = PerfDoctorEnv.Relative(_strOut) };
     }

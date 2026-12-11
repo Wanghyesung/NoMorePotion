@@ -26,6 +26,7 @@ public static class StudioPerfRules
     private const float KB = 1024.0f;
     private const float MB = 1024.0f * 1024.0f;
     private const int MAX_LINKS = 6;
+    private const int NEAR_LINES = 3;
 
     // ───────────── 정적 검사 규칙 (핫 메서드 본문 한 줄씩) ─────────────
 
@@ -166,7 +167,7 @@ public static class StudioPerfRules
         if (refSum.ToolMsAvg < 0.01f && refSum.ToolGcAvgBytes < 1.0f)
             return;
 
-        string strWho = _refAnalyzer.ImguiIsTool == true ? "프로파일러 · Unity CLI 연결 표시(OnGUI)" : "프로파일러 · Unity CLI 연결";
+        string strWho = _refAnalyzer.ImguiIsTool == true ? "측정 도구(프로파일러 · 개발용 OnGUI 표시)" : "측정 도구(프로파일러 등)";
         string strNote = $"{strWho}가 쓴 프레임당 {Ms(refSum.ToolMsAvg)} · {Bytes(refSum.ToolGcAvgBytes)} 는 프레임 · GC 숫자에서 뺐다 — 출시 빌드엔 없다";
         _refReport.Notes = string.IsNullOrEmpty(_refReport.Notes) == true ? strNote : _refReport.Notes + "\n" + strNote;
     }
@@ -654,7 +655,21 @@ public static class StudioPerfRules
         }
 
         float fTotalGrowMB = (refEnd.TotalAllocatedBytes - refStart.TotalAllocatedBytes) / MB;
-        if (fTotalGrowMB >= 50.0f)
+        if (fTotalGrowMB >= 50.0f && _refReport.Mode == "editor")
+        {
+            // 에디터는 프로파일러가 프레임 기록을 메모리에 들고 있다 (시험 프로젝트 실측: 2000 프레임에 +1.1GB) — 게임 몫과 못 가른다
+            _listOut.Add(new PerfDoctorFinding
+            {
+                Severity = SEV_INFO,
+                Area = "메모리",
+                Title = "전체 메모리가 늘었다 (에디터 — 프로파일러 기록 몫이 섞임)",
+                Evidence = $"{refStart.TotalAllocatedBytes / MB:F0}MB → {refEnd.TotalAllocatedBytes / MB:F0}MB (+{fTotalGrowMB:F0}MB)",
+                Cause = "에디터 측정에서는 프로파일러가 기록한 프레임을 메모리에 들고 있어 이 숫자에 섞인다 — 게임이 늘린 것인지 알 수 없다",
+                Fix = "게임 메모리는 '빌드로 정확하게' 로 잰다 (빌드는 기록을 파일로 내보내 섞이지 않는다)\n그 전까지는 위 '관리 힙' · '오브젝트 수' 숫자를 본다",
+                Impact = 0.0f,
+            });
+        }
+        else if (fTotalGrowMB >= 50.0f)
         {
             _listOut.Add(new PerfDoctorFinding
             {
@@ -939,7 +954,16 @@ public static class StudioPerfRules
                     refSite.Code = refExactFile.Lines[refSite.Line - 1].Trim();
 
                 ScanRule refLineRule = LineRule(refSite.Code);
-                refSite.Why = refLineRule != null ? refLineRule.Title : "할당한 줄 (콜스택)";
+                string strNear = "";
+                if (refLineRule == null && refExactFile != null && NearAllocLine(refExactFile, refSite.Line, out int iNear) == true)
+                {
+                    strNear = $" — 콜스택은 {refSite.Line}줄, 할당하는 줄은 바로 옆";
+                    refSite.Line = iNear;
+                    refSite.Code = refExactFile.Lines[iNear - 1].Trim();
+                    refLineRule = LineRule(refSite.Code);
+                }
+
+                refSite.Why = refLineRule != null ? refLineRule.Title + strNear : "할당한 줄 (콜스택)";
                 refSite.Fix = refLineRule != null ? refLineRule.Fix : "";
             }
             else if (TryScript(refSite.Owner, out string strPath, out string strOwnerMethod) == true)
@@ -966,6 +990,36 @@ public static class StudioPerfRules
             if (string.IsNullOrEmpty(refSite.Fix) == true)
                 refSite.Fix = "그 메서드 안의 new · 문자열 · LINQ · 람다를 찾아 필드 재사용으로 바꾼다";
         }
+    }
+
+    // 개발 빌드는 최적화된 C# 이라 콜스택 줄이 이웃 문장으로 밀리기도 한다 (실측: 할당 줄 바로 위 줄이 나옴)
+    // 받은 줄이 할당 규칙에 안 맞으면 같은 메서드 안의 아래 NEAR_LINES 줄 → 위 1줄에서 할당하는 줄을 찾는다
+    private static bool NearAllocLine(ScriptFile _refFile, int _iLine, out int _iFound)
+    {
+        _iFound = 0;
+        if (_iLine <= 0 || _iLine > _refFile.Lines.Length)
+            return false;
+
+        for (int i = _iLine + 1; i <= Mathf.Min(_iLine + NEAR_LINES, _refFile.Lines.Length); ++i)
+        {
+            string strCode = _refFile.Lines[i - 1];
+            if (m_refMethodSig.IsMatch(strCode) == true)
+                break;
+
+            if (LineRule(strCode.Trim()) != null)
+            {
+                _iFound = i;
+                return true;
+            }
+        }
+
+        if (_iLine > 1 && m_refMethodSig.IsMatch(_refFile.Lines[_iLine - 1]) == false && LineRule(_refFile.Lines[_iLine - 2].Trim()) != null)
+        {
+            _iFound = _iLine - 1;
+            return true;
+        }
+
+        return false;
     }
 
     private static ScanRule LineRule(string _strCode)
