@@ -1013,19 +1013,49 @@ public sealed class StudioPerfAnalyzer
         if (m_listMarkFrame.Count == 0)
             return;
 
+        // 같은 이름이 여러 번 나오면(봇이 시나리오를 되풀이) 한 줄로 합친다 — 처음 나온 순서대로
         int iEnd = m_listFrameMs.Count - 1;
+        List<string> listOrder = new List<string>();
+        Dictionary<string, List<Vector2Int>> hashRange = new Dictionary<string, List<Vector2Int>>();
         if (m_listMarkFrame[0] > 0)
-            AddSegment(_refReport, BEFORE_MARK_LABEL, 0, m_listMarkFrame[0] - 1);
+        {
+            listOrder.Add(BEFORE_MARK_LABEL);
+            hashRange[BEFORE_MARK_LABEL] = new List<Vector2Int> { new Vector2Int(0, m_listMarkFrame[0] - 1) };
+        }
 
         for (int i = 0; i < m_listMarkFrame.Count; ++i)
         {
             int iLast = i + 1 < m_listMarkFrame.Count ? m_listMarkFrame[i + 1] - 1 : iEnd;
-            AddSegment(_refReport, m_listMarkLabel[i], m_listMarkFrame[i], iLast);
+            string strLabel = m_listMarkLabel[i];
+            if (hashRange.TryGetValue(strLabel, out List<Vector2Int> listRange) == false)
+            {
+                listRange = new List<Vector2Int>();
+                hashRange[strLabel] = listRange;
+                listOrder.Add(strLabel);
+            }
+
+            listRange.Add(new Vector2Int(m_listMarkFrame[i], iLast));
         }
+
+        for (int i = 0; i < listOrder.Count; ++i)
+            AddSegment(_refReport, listOrder[i], hashRange[listOrder[i]]);
     }
 
-    private void AddSegment(PerfDoctorReport _refReport, string _strLabel, int _iFirst, int _iLast)
+    private static bool InRanges(List<Vector2Int> _listRange, int _iFrame)
     {
+        for (int i = 0; i < _listRange.Count; ++i)
+        {
+            if (_iFrame >= _listRange[i].x && _iFrame <= _listRange[i].y)
+                return true;
+        }
+
+        return false;
+    }
+
+    private void AddSegment(PerfDoctorReport _refReport, string _strLabel, List<Vector2Int> _listRange)
+    {
+        int iFirst = _listRange[0].x;
+        int iLast = _listRange[_listRange.Count - 1].y;
         List<float> listMs = new List<float>();
         double dMs = 0.0;
         double dGc = 0.0;
@@ -1033,15 +1063,18 @@ public sealed class StudioPerfAnalyzer
         double dDraw = 0.0;
         double[] arrCat = new double[CAT_COUNT];
         Dictionary<int, double> hashTop = new Dictionary<int, double>();
-        PerfDoctorSegment refSeg = new PerfDoctorSegment { Label = _strLabel, StartFrame = _iFirst, EndFrame = _iLast };
+        PerfDoctorSegment refSeg = new PerfDoctorSegment { Label = _strLabel, StartFrame = iFirst, EndFrame = iLast, Times = _listRange.Count };
         for (int a = 0; a < m_listAnalyzed.Count; ++a)
         {
             int iFrame = m_listAnalyzed[a];
-            if (iFrame < _iFirst)
+            if (iFrame < iFirst)
                 continue;
 
-            if (iFrame > _iLast)
+            if (iFrame > iLast)
                 break;
+
+            if (InRanges(_listRange, iFrame) == false)
+                continue;
 
             float fMs = m_listFrameMs[iFrame];
             listMs.Add(fMs);
@@ -1074,7 +1107,7 @@ public sealed class StudioPerfAnalyzer
 
         for (int i = 0; i < m_listCollect.Count; ++i)
         {
-            if (m_listCollect[i] >= _iFirst && m_listCollect[i] <= _iLast)
+            if (InRanges(_listRange, m_listCollect[i]) == true)
                 ++refSeg.GcCollects;
         }
 

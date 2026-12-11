@@ -228,6 +228,7 @@ public sealed class PerfDoctorSegment
     public string Label = "";
     public int StartFrame;
     public int EndFrame;
+    public int Times = 1;
     public int Frames;
     public float Seconds;
     public float AvgMs;

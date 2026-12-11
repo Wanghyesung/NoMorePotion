@@ -94,6 +94,20 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: ri
 .toggle { font-size: 12px; color: var(--text-secondary); background: none; border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; cursor: pointer; margin-left: 8px; }
 .empty { color: var(--text-secondary); font-size: 13px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.md { font-size: 14px; line-height: 1.65; }
+.md h3 { font-size: 18px; margin: 4px 0 10px; }
+.md h4 { font-size: 15px; margin: 22px 0 6px; padding-top: 12px; border-top: 1px solid var(--grid); }
+.md h4:first-child { border-top: 0; padding-top: 0; margin-top: 4px; }
+.md h5 { font-size: 14px; margin: 14px 0 4px; }
+.md p { margin: 6px 0; }
+.md ul, .md ol { margin: 4px 0 10px 22px; padding: 0; }
+.md li { margin: 3px 0; }
+.md hr { border: 0; border-top: 1px solid var(--grid); margin: 16px 0; }
+.md pre { background: var(--wash); padding: 8px 10px; border-radius: 6px; overflow: auto; }
+.md pre code { background: none; padding: 0; }
+.md .tablewrap { margin: 8px 0; }
+.ok { color: var(--good); font-weight: 700; }
+.ng { color: var(--critical); font-weight: 700; }
 @media (max-width: 800px) { .grid2 { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -104,6 +118,13 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: ri
   <div class="sub" id="meta"></div>
   <div class="note" id="notes"></div>
   <div class="tiles" id="tiles"></div>
+
+  <h2 id="claudeTitle" hidden>Claude 보고 — 무엇을 했고, 어디가 느렸고, 어떻게 고치나</h2>
+  <div class="card md" id="claude" hidden></div>
+
+  <h2 id="botTitle" hidden>봇 플레이 — 단계별</h2>
+  <div class="sub" id="botMeta" hidden></div>
+  <div class="card tablewrap" id="botTable" hidden style="margin-top:8px"></div>
 
   <h2 id="segTitle" hidden>구간별 — 기록 중에 적은 이름</h2>
   <div class="card tablewrap" id="segTable" hidden></div>
@@ -149,6 +170,7 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: ri
 </div>
 </div>
 
+<script id="claude-report" type="text/markdown"></script>
 <script id="perf-data" type="application/json">/*__PERF_DATA__*/null</script>
 <script>
 (function () {
@@ -439,13 +461,76 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: ri
     box.appendChild(tb);
   }
 
+  // ── Claude 보고 (perf-agent.ps1 이 claude-report 칸에 마크다운을 넣는다) ──
+  function mdInline(t) {
+    t = t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    t = t.replace(/`([^`]+)`/g, "<code>$1</code>");
+    t = t.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+    t = t.replace(/자동 해결: 가능/g, '<span class="chip good"><span class="dot">✓</span>자동 해결 가능</span>');
+    t = t.replace(/자동 해결: 불가/g, '<span class="chip info"><span class="dot">i</span>자동 해결 불가</span>');
+    t = t.replace(/(^|\s)✓/g, '$1<span class="ok">✓</span>').replace(/(^|\s)✗/g, '$1<span class="ng">✗</span>');
+    return t;
+  }
+  function mdEsc(t) { return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function mdCells(l) { l = l.trim(); if (l.charAt(0) === "|") l = l.slice(1); if (l.charAt(l.length - 1) === "|") l = l.slice(0, -1); return l.split("|").map(function (c) { return mdInline(c.trim()); }); }
+  var MD_BLOCK = /^(#{1,4}\s|```|\s*\||\s*([-*]|\d+\.)\s+|\s*-{3,}\s*$)/;
+  function renderMd(text) {
+    var lines = text.replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/), out = [], i = 0;
+    while (i < lines.length) {
+      var l = lines[i];
+      if (/^\s*$/.test(l)) { i++; continue; }
+      if (/^```/.test(l)) { var code = []; i++; while (i < lines.length && !/^```/.test(lines[i])) { code.push(mdEsc(lines[i])); i++; } i++; out.push("<pre><code>" + code.join("\n") + "</code></pre>"); continue; }
+      var h = /^(#{1,4})\s+(.*)$/.exec(l);
+      if (h) { var lv = Math.min(5, h[1].length + 2); out.push("<h" + lv + ">" + mdInline(h[2]) + "</h" + lv + ">"); i++; continue; }
+      if (/^\s*-{3,}\s*$/.test(l)) { out.push("<hr>"); i++; continue; }
+      if (/^\s*\|/.test(l) && i + 1 < lines.length && /^[\s|:\-]+$/.test(lines[i + 1]) && lines[i + 1].indexOf("-") >= 0) {
+        var head = mdCells(l), tb = "<div class='tablewrap'><table><tr>" + head.map(function (c) { return "<th>" + c + "</th>"; }).join("") + "</tr>";
+        i += 2;
+        while (i < lines.length && /^\s*\|/.test(lines[i])) { tb += "<tr>" + mdCells(lines[i]).map(function (c) { return "<td>" + c + "</td>"; }).join("") + "</tr>"; i++; }
+        out.push(tb + "</table></div>"); continue;
+      }
+      if (/^\s*([-*]|\d+\.)\s+/.test(l)) {
+        var ordered = /^\s*\d+\./.test(l), items = [];
+        while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) {
+          items.push(mdInline(lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ""))); i++;
+          while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*]|\d+\.)\s+/.test(lines[i])) { items[items.length - 1] += " " + mdInline(lines[i].trim()); i++; }
+        }
+        var tag = ordered ? "ol" : "ul";
+        out.push("<" + tag + ">" + items.map(function (x) { return "<li>" + x + "</li>"; }).join("") + "</" + tag + ">"); continue;
+      }
+      var para = [];
+      while (i < lines.length && !/^\s*$/.test(lines[i]) && (para.length === 0 || !MD_BLOCK.test(lines[i]))) { para.push(mdInline(lines[i])); i++; }
+      out.push("<p>" + para.join("<br>") + "</p>");
+    }
+    return out.join("\n");
+  }
+  var claudeText = (document.getElementById("claude-report").textContent || "").replace(/<\\\//g, "</").trim();
+  if (claudeText) {
+    document.getElementById("claudeTitle").hidden = false;
+    var cBox = document.getElementById("claude"); cBox.hidden = false; cBox.innerHTML = renderMd(claudeText);
+  }
+
+  // ── 봇 플레이 단계 ──
+  var bot = R.Bot;
+  if (bot && bot.Steps && bot.Steps.length) {
+    document.getElementById("botTitle").hidden = false;
+    var bm = document.getElementById("botMeta"); bm.hidden = false;
+    bm.textContent = (bot.Instruction ? "지시: " + bot.Instruction : "지시 없음 — Claude 가 알아서") + " · '" + bot.Title + "' · " + Math.round(bot.Seconds) + "초" + (bot.Rounds > 1 ? " · " + bot.Rounds + "바퀴" : "") +
+      " · 실패 " + bot.Failed + "단계 · 던짐 " + bot.Thrown + " · 떨어짐 " + bot.Landed + " · 마심 " + bot.Drunk + " · 보스 타격 " + bot.BossHits + " · 처치 " + bot.BossKills + " · 사망 " + bot.Deaths + (bot.Finished ? "" : " · 끝까지 못 감");
+    document.getElementById("botTable").hidden = false;
+    var botRows = bot.Steps.map(function (st) {
+      return { bar: 0, cells: [st.Ok ? "✓" : "✗", (bot.Rounds > 1 ? st.Round + "바퀴 · " : "") + st.Do + (st.Label ? " [" + st.Label + "]" : ""), { text: Math.round(st.Start) + "~" + Math.round(st.End) + "초", num: true }, st.Message] };
+    });
+    table("botTable", ["", "단계", "시간", "결과"], botRows, -1, 0);
+  }
+
   var segs = R.Segments || [];
   if (segs.length) {
     document.getElementById("segTitle").hidden = false; document.getElementById("segTable").hidden = false;
     var segMax = 0; segs.forEach(function (sg) { segMax = Math.max(segMax, sg.P95Ms); });
     var segRows = segs.map(function (sg) {
       var tops = (sg.TopNames || []).slice(0, 3).map(function (nm, ti) { return nm + " " + ms(sg.TopAvgMs[ti]); }).join(" · ");
-      return { bar: sg.P95Ms, cells: [sg.Label, { text: sg.Seconds.toFixed(1) + "초", num: true }, { text: ms(sg.P50Ms) + " · " + Math.round(sg.Fps) + "fps", num: true }, { text: ms(sg.P95Ms), num: true }, { text: ms(sg.MaxMs), num: true }, { text: sg.Hitches + "", num: true }, { text: bytes(sg.GcAvgBytes), num: true }, { text: tops }] };
+      return { bar: sg.P95Ms, cells: [sg.Label + (sg.Times > 1 ? " (" + sg.Times + "번)" : ""), { text: sg.Seconds.toFixed(1) + "초", num: true }, { text: ms(sg.P50Ms) + " · " + Math.round(sg.Fps) + "fps", num: true }, { text: ms(sg.P95Ms), num: true }, { text: ms(sg.MaxMs), num: true }, { text: sg.Hitches + "", num: true }, { text: bytes(sg.GcAvgBytes), num: true }, { text: tops }] };
     });
     table("segTable", ["구간", "시간", "보통", "느린 5% (p95)", "최대", "끊김", "GC/프레임", "가장 비싼 곳 (프레임당)"], segRows, 3, segMax);
   }

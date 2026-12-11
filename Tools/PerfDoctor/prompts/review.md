@@ -1,6 +1,6 @@
 # PR 리뷰 댓글 반영 (NoMorePotion · Unity C#)
 
-이 브랜치는 성능 진단 에이전트가 올린 PR 이다. 사용자가 준 댓글 파일(Logs/PerfDoctor/agent/comments-*.md)에는 **저장소 주인**이 단 리뷰 댓글만 들어 있다 (파일:줄이 붙은 것은 그 줄에 단 댓글).
+지금 폴더는 성능 테스트용 **작업 사본**(git worktree)이고, 이 PR 의 브랜치가 체크아웃돼 있다. 고칠 파일은 이 폴더 안의 것만 고친다. 사용자가 준 댓글 파일(메인 프로젝트의 Logs/PerfDoctor/agent/comments-*.md — 읽기만)에는 **저장소 주인**이 단 리뷰 댓글만 들어 있다 (파일:줄이 붙은 것은 그 줄에 단 댓글).
 
 ## 순서
 1. `git log -5` 와 `git diff HEAD~1` 로 이 PR 이 무엇을 바꿨는지 본다.

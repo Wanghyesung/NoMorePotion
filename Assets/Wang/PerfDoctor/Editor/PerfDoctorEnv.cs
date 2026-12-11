@@ -31,7 +31,23 @@ public static class PerfDoctorEnv
     public static bool HasBot => false;
     public static string ProjectDir => Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
     public static string ProjectName => Path.GetFileName(ProjectDir);
-    public static string ReportDir => Path.Combine(ProjectDir, "Logs", "PerfDoctor");
+    // 하위 세션(작업 사본 Unity)은 -doctorOut <메인 프로젝트의 Logs/PerfDoctor> 로 결과를 메인 쪽에 쓴다
+    public const string ARG_OUT = "-doctorOut";
+    private static string m_strReportDir = null;
+
+    public static string ReportDir
+    {
+        get
+        {
+            if (m_strReportDir == null)
+            {
+                string strOut = StudioPerfBot.ReadArg(Environment.GetCommandLineArgs(), ARG_OUT);
+                m_strReportDir = strOut.Length > 0 ? Path.GetFullPath(strOut) : Path.Combine(ProjectDir, "Logs", "PerfDoctor");
+            }
+
+            return m_strReportDir;
+        }
+    }
     public static string BuildDir => Path.Combine(ProjectDir, "Builds", "PerfDoctor");
 
     [MenuItem("Tools/성능 진단 창", false, 2000)]

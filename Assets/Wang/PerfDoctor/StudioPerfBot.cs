@@ -40,6 +40,8 @@ public sealed class PerfBotScenario
 {
     public string Title = "";
     public string Instruction = "";
+    // 0 보다 크면 그 분만큼 플레이한다 — 단계를 다 하고 시간이 남으면 enterGame 뒤부터 되풀이한다
+    public float Minutes;
     public List<PerfBotStep> Steps = new List<PerfBotStep>();
 }
 
@@ -47,6 +49,7 @@ public sealed class PerfBotScenario
 public sealed class PerfBotResult
 {
     public int Index;
+    public int Round = 1;
     public string Do = "";
     public string Label = "";
     public bool Ok;
@@ -62,6 +65,8 @@ public sealed class PerfBotLog
     public string Instruction = "";
     public bool Finished;
     public float Seconds;
+    public float Minutes;
+    public int Rounds;
     public int Thrown;
     public int Landed;
     public int Drunk;
@@ -131,6 +136,7 @@ public sealed class StudioPerfBot : MonoBehaviour
     private const float FIGHT_WALK_MAX = 120.0f;
     private const float FIGHT_WALK_SECONDS = 30.0f;
     private const int MONSTER_LIST = 20;
+    private const float MIN_STEP_LEFT = 3.0f;
 
     public static bool IsRunning { get; private set; }
 
@@ -193,12 +199,27 @@ public sealed class StudioPerfBot : MonoBehaviour
         InputSystem.settings.backgroundBehavior = InputSettings.BackgroundBehavior.IgnoreFocus;
         m_refKeyboard = InputSystem.AddDevice<Keyboard>("PerfBotKeyboard");
         m_refMouse = InputSystem.AddDevice<Mouse>("PerfBotMouse");
+        BlockRealInput();
         m_refFocusedField = typeof(InputManager).GetField("focused", BindingFlags.Instance | BindingFlags.NonPublic);
         FieldInfo refSens = typeof(FSM).GetField("rotateSensitivity", BindingFlags.Instance | BindingFlags.NonPublic);
         m_refLog.Title = m_refScenario.Title;
         m_refLog.Instruction = m_refScenario.Instruction;
         Application.logMessageReceived += OnLog;
         StartCoroutine(RunAll(refSens));
+    }
+
+    // 봇이 도는 동안 사람은 다른 창에서 일한다 — 진짜 키보드 · 마우스 · 패드가 게임에 새어 들지 않게 끈다 (이 실행에서만)
+    private void BlockRealInput()
+    {
+        for (int i = 0; i < InputSystem.devices.Count; ++i)
+        {
+            InputDevice refDevice = InputSystem.devices[i];
+            if (refDevice == m_refKeyboard || refDevice == m_refMouse)
+                continue;
+
+            if (refDevice is Keyboard || refDevice is Pointer || refDevice is Gamepad)
+                InputSystem.DisableDevice(refDevice);
+        }
     }
 
     private void OnDestroy()
@@ -271,13 +292,42 @@ public sealed class StudioPerfBot : MonoBehaviour
         if (listStep.Count == 0 || listStep[0].Do != "enterGame")
             listStep.Insert(0, new PerfBotStep { Do = "enterGame" });
 
-        for (int i = 0; i < listStep.Count; ++i)
+        // Minutes 가 있으면 게임에 들어간 뒤부터 그 시간을 채운다 — 마지막 단계는 남은 시간에 맞춰 줄인다
+        float fPlayLimit = m_refScenario.Minutes > 0.0f ? m_refScenario.Minutes * 60.0f : 0.0f;
+        float fPlayStart = -1.0f;
+        m_refLog.Minutes = m_refScenario.Minutes;
+        m_refLog.Rounds = 1;
+        int iIndex = 0;
+        int iStep = 0;
+        while (true)
         {
-            PerfBotStep refStep = listStep[i];
+            if (iStep >= listStep.Count)
+            {
+                bool bTimeLeft = fPlayLimit > 0.0f && fPlayStart >= 0.0f && Time.realtimeSinceStartup - fPlayStart < fPlayLimit - MIN_STEP_LEFT;
+                if (bTimeLeft == false || listStep.Count < 2)
+                    break;
+
+                iStep = 1;
+                ++m_refLog.Rounds;
+                Debug.Log($"[성능 진단 봇] {m_refLog.Rounds}바퀴째");
+            }
+
+            PerfBotStep refStep = listStep[iStep];
+            if (fPlayLimit > 0.0f && fPlayStart >= 0.0f)
+            {
+                float fLeft = fPlayLimit - (Time.realtimeSinceStartup - fPlayStart);
+                if (fLeft < MIN_STEP_LEFT)
+                    break;
+
+                refStep = FitTime(refStep, fLeft);
+            }
+
+            ++iStep;
+            int i = iIndex++;
             if (string.IsNullOrEmpty(refStep.Label) == false)
                 StudioPerfMarks.Mark(refStep.Label);
 
-            PerfBotResult refResult = new PerfBotResult { Index = i, Do = refStep.Do, Label = refStep.Label, Start = Time.realtimeSinceStartup - fStart };
+            PerfBotResult refResult = new PerfBotResult { Index = i, Round = m_refLog.Rounds, Do = refStep.Do, Label = refStep.Label, Start = Time.realtimeSinceStartup - fStart };
             Debug.Log($"[성능 진단 봇] {i}. {refStep.Do} {refStep.Target} {refStep.Potion} {refStep.Label}");
             m_bStepDone = false;
             m_bStepOk = false;
@@ -310,10 +360,13 @@ public sealed class StudioPerfBot : MonoBehaviour
             Debug.Log($"[성능 진단 봇] {i}. {refStep.Do} → {(refResult.Ok ? "성공" : "실패")} {refResult.Message}");
             WriteLog(Time.realtimeSinceStartup - fStart, false);
             if (refStep.Do == "enterGame")
+            {
                 WriteCatalog();
+                if (refResult.Ok == false)
+                    break;
 
-            if (refStep.Do == "enterGame" && refResult.Ok == false)
-                break;
+                fPlayStart = Time.realtimeSinceStartup;
+            }
         }
 
         WriteCatalog();
@@ -322,6 +375,35 @@ public sealed class StudioPerfBot : MonoBehaviour
         yield return new WaitForSecondsRealtime(2.0f);
         Debug.Log("[성능 진단 봇] 시나리오 끝 — 게임을 닫는다");
         Application.Quit(0);
+    }
+
+    // 남은 시간보다 긴 단계는 남은 시간에 맞춘 사본으로 (원래 시나리오는 그대로 — 다음 바퀴에 다시 쓴다)
+    private static PerfBotStep FitTime(PerfBotStep _refStep, float _fLeft)
+    {
+        float fDefault;
+        switch (_refStep.Do)
+        {
+            case "fightBoss":
+                fDefault = 60.0f;
+                break;
+            case "wait":
+            case "move":
+                fDefault = 1.0f;
+                break;
+            case "goTo":
+                fDefault = 90.0f;
+                break;
+            default:
+                return _refStep;
+        }
+
+        float fWant = _refStep.Seconds > 0.0f ? _refStep.Seconds : fDefault;
+        if (fWant <= _fLeft)
+            return _refStep;
+
+        PerfBotStep refFit = JsonUtility.FromJson<PerfBotStep>(JsonUtility.ToJson(_refStep));
+        refFit.Seconds = _fLeft;
+        return refFit;
     }
 
     private void Done(bool _bOk, string _strMessage)

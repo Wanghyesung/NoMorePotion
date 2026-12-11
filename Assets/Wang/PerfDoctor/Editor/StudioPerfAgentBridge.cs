@@ -76,11 +76,11 @@ public sealed class PerfAgentStatus
 
 /*///////////////////////////////////////////
             StudioPerfAgentBridge
-기능 : 진단 도구 ↔ Claude 에이전트 다리
-       ① 요청 파일 감시: 에이전트가 requests/<id>.request.json 을 두면 (컴파일 · 플레이 · 다른 진단이 없을 때)
-          한 번 AssetDatabase.Refresh(브랜치가 바뀌었을 수 있다) → 진단(기본: 시나리오 — 봇이 플레이) → <id>.done.json
-       ② 배치 모드 입구: Unity 가 꺼져 있으면 스크립트가 Unity.exe -batchmode -executeMethod StudioPerfAgentBridge.Cli 로 같은 일을 한다
-       ③ 에이전트 실행: 진단 창 버튼 → powershell perf-agent.ps1 -Mode analyze|fix|watch|schedule (창 없이 · 결과는 status.json)
+기능 : 진단 도구 ↔ Claude 에이전트 다리 (메인 세션 = 지금 쓰는 에디터, 하위 세션 = 작업 사본 Unity)
+       ① 요청 파일 감시: requests/<id>.request.json 이 있으면 이 에디터에서 진단 → <id>.done.json (예전 방식 — 지금 스크립트는 쓰지 않는다)
+       ② 배치 모드 입구: 하위 세션. perf-agent.ps1 이 작업 사본(<프로젝트>_PerfWorker)을 맞춘 뒤
+          Unity.exe -batchmode -projectPath <작업 사본> -executeMethod StudioPerfAgentBridge.Cli -doctorOut <메인 Logs/PerfDoctor> 로 빌드 · 플레이 · 분석
+       ③ 에이전트 실행: 진단 창 버튼 → powershell perf-agent.ps1 -Mode play|human|analyze|fix|watch|schedule (창 없이 · 진행은 status.json)
        ④ PR 댓글 자동 확인: 켜 두면 Unity 가 열려 있는 동안 WATCH_MINUTES 마다 -Mode watch
  *///////////////////////////////////////////
 
@@ -321,30 +321,29 @@ public static class StudioPerfAgentBridge
         }
     }
 
-    public static string LatestAnalysis()
+    // 진단 창 [멈춤] — 이 도구가 띄운 에이전트(powershell)와 그 아래 하위 세션(작업 사본 Unity · 게임)을 함께 끈다
+    public static string StopAgent()
     {
-        if (Directory.Exists(AgentDir) == false)
-            return "";
+        PerfAgentStatus refStatus = ReadStatus();
+        if (refStatus == null || refStatus.Pid <= 0 || AgentRunning() == false)
+            return "돌고 있는 테스트가 없다";
 
-        // 심화 분석(analysis-*) · 플레이 보고(play-*) 중 가장 새 것
-        string strBest = "";
-        DateTime tBest = DateTime.MinValue;
-        string[] arrPattern = { "analysis-*.md", "play-*.md" };
-        for (int p = 0; p < arrPattern.Length; ++p)
+        try
         {
-            string[] arrFile = Directory.GetFiles(AgentDir, arrPattern[p]);
-            for (int i = 0; i < arrFile.Length; ++i)
-            {
-                DateTime tWrite = File.GetLastWriteTimeUtc(arrFile[i]);
-                if (tWrite > tBest)
-                {
-                    tBest = tWrite;
-                    strBest = arrFile[i];
-                }
-            }
+            using (Process refKill = Process.Start(new ProcessStartInfo("taskkill.exe", $"/PID {refStatus.Pid} /T /F") { UseShellExecute = false, CreateNoWindow = true }))
+                refKill.WaitForExit(10000);
+        }
+        catch (Exception refEx)
+        {
+            return $"멈추지 못했다: {refEx.Message}";
         }
 
-        return strBest;
+        refStatus.State = "failed";
+        refStatus.Message = "멈춤 — 직접 멈췄다";
+        refStatus.Detail = "";
+        refStatus.Updated = DateTime.Now.ToString("HH:mm:ss");
+        WriteStatus(refStatus);
+        return "";
     }
 
     // ───────────── 설치 확인 ─────────────

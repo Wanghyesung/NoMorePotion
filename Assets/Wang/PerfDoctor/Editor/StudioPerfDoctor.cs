@@ -35,7 +35,9 @@ public sealed class PerfDoctorResult
 public static class StudioPerfDoctor
 {
     public const int DEFAULT_SECONDS = 20;
-    public const int MAX_SECONDS = 123;
+    public const int MAX_SECONDS = 600;
+    public const int MIN_MINUTES = 1;
+    public const int MAX_MINUTES = 10;
     public const string REPORT_PREFIX = "perf-doctor-";
     private const string PROFILE_DIR = "doctor";
     private const float WARMUP_SECONDS = 2.0f;
@@ -102,7 +104,7 @@ public static class StudioPerfDoctor
             string strScenario = string.IsNullOrEmpty(_strScenario) == false ? _strScenario : LatestScenario();
             refScenario = File.Exists(strScenario) == true ? ReadJson<PerfBotScenario>(strScenario) : null;
             if (refScenario == null)
-                return Fail(ReportPath(PerfDoctorEnv.Stamp()), $"시나리오가 없다 — {PerfDoctorEnv.Relative(ScenarioDir)} 에 scenario-*.json 이 필요하다 (진단 창 'Claude 가 플레이' 가 만든다)");
+                return Fail(ReportPath(PerfDoctorEnv.Stamp()), $"시나리오가 없다 — {PerfDoctorEnv.Relative(ScenarioDir)} 에 scenario-*.json 이 필요하다 (진단 창 '테스트 시작' 이 만든다)");
 
             // 봇이 다 끝나면 게임을 스스로 닫는다 — 측정 초는 넉넉한 안전선
             iSeconds = SCENARIO_MAX_SECONDS;
@@ -134,6 +136,7 @@ public static class StudioPerfDoctor
             return Fail(strOut, strError);
 
         // 3. 기록 읽기 → 분석 → 진단 → 보고서
+        Progress("기록 분석 중…", 0.55f);
         PerfDoctorReport refReport = NewReport("build", $"{PerfDoctorEnv.Relative(PerfDoctorEnv.BuildDir)} · {strPlayNote} 플레이");
         refReport.Capture = ReadJson<PerfCaptureInfo>(Path.Combine(strProfileDir, StudioPerfCapture.INFO_FILE)) ?? new PerfCaptureInfo();
         refReport.CensusStart = ReadJson<PerfCensus>(Path.Combine(strProfileDir, StudioPerfCapture.CENSUS_START)) ?? new PerfCensus();
@@ -196,7 +199,8 @@ public static class StudioPerfDoctor
 
         strArgs += _strPlayArgs;
 
-        Progress(PerfDoctorEnv.HasBot == true ? $"게임을 {_iSeconds}초 동안 돌려 기록 중…" : $"게임 창에서 {_iSeconds}초 동안 직접 플레이한다 — 끝나면 저절로 닫힌다", 0.4f);
+        string strPlaying = _strPlayArgs.Contains(StudioPerfBot.ARG_SCENARIO) == true ? "봇이 게임을 플레이하며 기록 중…" : $"게임 창에서 {_iSeconds / 60}분 {_iSeconds % 60}초 동안 직접 플레이한다 — 끝나면 저절로 닫힌다";
+        Progress(strPlaying, 0.4f);
         string strInfo = Path.Combine(_strProfileDir, StudioPerfCapture.INFO_FILE);
         using (Process refProcess = Process.Start(new ProcessStartInfo(_strExe, strArgs) { UseShellExecute = false }))
         {
@@ -411,10 +415,23 @@ public static class StudioPerfDoctor
         return new PerfDoctorResult { Pass = false, Summary = _strSummary, Output = PerfDoctorEnv.Relative(_strOut), ReportPath = _strOut };
     }
 
+    // 배치 모드(하위 세션)에서는 로그에 한 줄 — perf-agent.ps1 이 읽어 진단 창에 '지금 하는 일' 로 보인다
+    public const string PROGRESS_TAG = "[성능 진단 진행] ";
+    private static string m_strLastProgress = "";
+
     private static void Progress(string _strText, float _fValue)
     {
         if (Application.isBatchMode == false)
+        {
             EditorUtility.DisplayProgressBar("성능 진단", _strText, _fValue);
+            return;
+        }
+
+        if (_strText == m_strLastProgress)
+            return;
+
+        m_strLastProgress = _strText;
+        Debug.Log(PROGRESS_TAG + _strText);
     }
 
     private static void ClearProgress()
