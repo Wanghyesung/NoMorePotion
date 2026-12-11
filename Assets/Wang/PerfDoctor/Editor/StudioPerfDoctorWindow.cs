@@ -8,8 +8,8 @@ using UnityEngine;
 기능 : 성능 진단 창 (메뉴는 PerfDoctorEnv) — 버튼 하나로 진단을 돌리고 결과를 바로 그린다
        위: 방식(빌드로 정확하게 · 에디터에서 바로) · 측정 초 · [진단 시작] · 기록 중이면 '구간' 칸 (StudioPerfMarks)
        구간 표시가 있으면 구간별 표와 프레임 그래프의 세로선으로 보인다
-       빌드 진단의 플레이: 직접 · 직접 + 녹화 · 녹화 재생(사람 없이) — StudioPerfReplay
-       'Claude 에게 맡기기': 심화 분석 → 해결 PR → PR 댓글 반영 (StudioPerfAgentBridge → Tools/PerfDoctor/perf-agent.ps1 → Claude Code)
+       빌드 진단의 플레이: 직접 · 시나리오(StudioPerfBot 이 JSON 대로 플레이)
+       'Claude 에게 맡기기': 말로 시킨 플레이(Claude 가 시나리오를 쓰고 봇이 플레이) · 심화 분석 → 해결 PR → PR 댓글 반영 (StudioPerfAgentBridge → Tools/PerfDoctor/perf-agent.ps1 → Claude Code)
        '자동 개선': 결과에 나온 에셋의 반입 설정(크기 · 압축 · Read/Write · 밉맵 · 소리 Load Type)을 골라 적용 · 되돌리기 (StudioPerfAutoFix)
        아래: 숫자 타일 · 프레임 시간(범주별 쌓은 막대) · GC 할당 · 메모리 그래프 · 진단(무엇이 문제 · 왜 · 어떻게) · 스크립트 줄/에셋 바로 열기
        같은 내용의 HTML 보고서(perf-doctor-*.html)를 브라우저로도 연다
@@ -22,7 +22,7 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
     private const string PREF_CALLSTACKS = "StudioPerfDoctor.Callstacks";
     private const string PREF_HTML = "StudioPerfDoctor.OpenHtml";
     private const string PREF_PLAY = "StudioPerfDoctor.Play";
-    private static readonly string[] m_arrPlay = { "직접 플레이", "직접 플레이 + 녹화", "녹화 재생 (사람 없이)" };
+    private static readonly string[] m_arrPlay = { "직접 플레이", "시나리오 (봇이 플레이)" };
     private const float CHART_HEIGHT = 150.0f;
     private const float MINI_HEIGHT = 80.0f;
     private const float TILE_HEIGHT = 54.0f;
@@ -99,6 +99,10 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
             m_strReportPath = StudioPerfDoctor.LatestReport();
 
         Load(m_strReportPath);
+        // 창이 열릴 때의 상태는 이미 본 것으로 친다 — 이후 바뀐 것만 따라간다
+        PerfAgentStatus refStatus = StudioPerfAgentBridge.ReadStatus();
+        if (refStatus != null && SessionState.GetString(SESSION_SEEN_PLAY, "").Length == 0)
+            SessionState.SetString(SESSION_SEEN_PLAY, refStatus.State + "|" + refStatus.Updated + "|" + refStatus.Output);
     }
 
     private double m_dNextAgentRepaint = 0.0;
@@ -115,8 +119,39 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         if (EditorApplication.timeSinceStartup >= m_dNextAgentRepaint)
         {
             m_dNextAgentRepaint = EditorApplication.timeSinceStartup + 1.0;
+            FollowPlay();
             Repaint();
         }
+    }
+
+    private const string SESSION_SEEN_PLAY = "StudioPerfDoctor.SeenPlay";
+
+    // 'Claude 가 플레이' 가 돌면 봇 진단 결과가 나오는 즉시 창에 띄우고, Claude 보고까지 끝나면 HTML 을 한 번 연다
+    private void FollowPlay()
+    {
+        PerfAgentStatus refStatus = StudioPerfAgentBridge.ReadStatus();
+        if (refStatus == null || refStatus.Mode != "play")
+            return;
+
+        string strLatest = StudioPerfDoctor.LatestReport();
+        if (string.IsNullOrEmpty(strLatest) == false && strLatest != m_strReportPath
+            && (File.Exists(m_strReportPath) == false || File.GetLastWriteTimeUtc(strLatest) > File.GetLastWriteTimeUtc(m_strReportPath)))
+            Load(strLatest);
+
+        string strKey = refStatus.State + "|" + refStatus.Updated + "|" + refStatus.Output;
+        string strSeen = SessionState.GetString(SESSION_SEEN_PLAY, "");
+        if (strSeen.Length == 0)
+        {
+            SessionState.SetString(SESSION_SEEN_PLAY, strKey);
+            return;
+        }
+
+        if (strKey == strSeen)
+            return;
+
+        SessionState.SetString(SESSION_SEEN_PLAY, strKey);
+        if (refStatus.State == "done" && m_bOpenHtml == true)
+            OpenHtml();
     }
 
     private void Load(string _strPath)
@@ -152,12 +187,13 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         EnsureStyles();
         m_vScroll = EditorGUILayout.BeginScrollView(m_vScroll);
         DrawControls();
+        DrawAgent();
         if (m_refReport != null)
         {
             DrawHeader();
             DrawTiles();
+            DrawBot();
             DrawSegments();
-            DrawAgent();
             DrawAutoFix();
             DrawFrameChart();
             DrawGcChart();
@@ -226,12 +262,14 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
                 EditorPrefs.SetInt(PREF_PLAY, m_iPlay);
             }
 
-            string strReplay = StudioPerfDoctor.LatestReplay();
-            PerfReplayInfo refReplay = strReplay.Length > 0 ? StudioPerfReplay.ReadInfo(strReplay) : null;
-            string strReplayText = refReplay != null
-                ? $"녹화: {Path.GetFileNameWithoutExtension(strReplay)} · {refReplay.Seconds:F0}초 · 씬 {refReplay.Scenes.Count}개 · 입력 {refReplay.Events}개 (재생 중엔 키보드 · 마우스를 만지지 않는다)"
-                : "녹화 없음 — '직접 플레이 + 녹화' 로 한 번 플레이하면 그 뒤로는 사람 없이 같은 플레이로 잰다";
-            EditorGUILayout.LabelField(strReplayText, EditorStyles.wordWrappedMiniLabel);
+            if (m_iPlay == 1)
+            {
+                string strScenario = StudioPerfDoctor.LatestScenario();
+                string strScenarioText = strScenario.Length > 0
+                    ? $"시나리오: {Path.GetFileName(strScenario)} — 봇이 게임을 켜고 오프라인으로 들어가 단계대로 플레이한 뒤 스스로 닫는다 (그동안 키보드 · 마우스는 쓰지 않는다)"
+                    : "시나리오 없음 — 아래 'Claude 가 플레이' 에 말로 적으면 Claude 가 만든다";
+                EditorGUILayout.LabelField(strScenarioText, EditorStyles.wordWrappedMiniLabel);
+            }
         }
 
         bool bBusy = IsJobBusy() == true || StudioPerfLive.State != StudioPerfLive.eState.Idle;
@@ -304,8 +342,8 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
 
         int iSeconds = m_iSeconds;
         bool bCallstacks = m_bCallstacks;
-        StudioPerfDoctor.ePlay ePlay = (StudioPerfDoctor.ePlay)m_iPlay;
-        if (PerfDoctorEnv.Queue(() => StudioPerfDoctor.RunBuild(iSeconds, bCallstacks, ePlay)) == false)
+        StudioPerfDoctor.ePlay ePlay = (StudioPerfDoctor.ePlay)Mathf.Clamp(m_iPlay, 0, 1);
+        if (PerfDoctorEnv.Queue(() => StudioPerfDoctor.RunBuild(iSeconds, bCallstacks, ePlay, "")) == false)
             EditorUtility.DisplayDialog("성능 진단", "다른 작업(빌드 · 감사 · 진단)이 돌고 있다 — 끝난 뒤 다시 누른다.", "확인");
     }
 
@@ -440,7 +478,18 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         PerfAgentStatus refStatus = StudioPerfAgentBridge.ReadStatus();
         bool bRunning = StudioPerfAgentBridge.AgentRunning();
         if (bRunning == true && refStatus != null)
-            EditorGUILayout.HelpBox($"[{refStatus.Mode}] 진행 중 — {refStatus.Message} ({refStatus.Updated})", MessageType.Info);
+        {
+            string strElapsed = "";
+            if (System.DateTime.TryParse(refStatus.Since, out System.DateTime dtSince) == true)
+            {
+                System.TimeSpan tsElapsed = System.DateTime.Now.TimeOfDay - dtSince.TimeOfDay;
+                if (tsElapsed.TotalSeconds >= 0.0)
+                    strElapsed = $" · {(int)tsElapsed.TotalMinutes}분 {tsElapsed.Seconds}초째";
+            }
+
+            string strDetail = string.IsNullOrEmpty(refStatus.Detail) == true ? "" : $"\n지금: {refStatus.Detail} ({refStatus.Updated})";
+            EditorGUILayout.HelpBox($"[{refStatus.Mode}] 진행 중{strElapsed} — {refStatus.Message}{strDetail}", MessageType.Info);
+        }
         else if (refStatus != null && string.IsNullOrEmpty(refStatus.State) == false)
         {
             MessageType eType = refStatus.State == "failed" ? MessageType.Error : MessageType.None;
@@ -454,6 +503,29 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
             EditorGUILayout.HelpBox(m_strAgentError, MessageType.Warning);
 
         bool bCanRun = m_strClaude.Length > 0 && bRunning == false;
+
+        // 말로 시키는 플레이 — Claude 가 시나리오(JSON)를 쓰고, 봇이 빌드에서 플레이하며 재고, Claude 가 보고한다
+        EditorGUILayout.LabelField(new GUIContent("Claude 가 플레이", "예: 포션 여러 개 던져 보고, 숲 보스랑 1분 싸우고, 일부러 죽었다가 부활해 봐"), EditorStyles.miniBoldLabel);
+        m_strInstruction = EditorGUILayout.TextArea(m_strInstruction, GUILayout.MinHeight(40.0f));
+        EditorGUILayout.BeginHorizontal();
+        using (new EditorGUI.DisabledScope(bCanRun == false || string.IsNullOrWhiteSpace(m_strInstruction) == true))
+        {
+            if (GUILayout.Button("Claude 가 플레이 → 보고", GUILayout.Height(26.0f), GUILayout.Width(170.0f)) == true)
+                m_strAgentError = StartPlay(m_strInstruction);
+        }
+
+        using (new EditorGUI.DisabledScope(StudioPerfDoctor.LatestScenario().Length == 0 || IsJobBusy() == true))
+        {
+            if (GUILayout.Button("마지막 시나리오 다시 (Claude 없이)", GUILayout.Height(26.0f)) == true)
+            {
+                int iKeep = m_iSeconds;
+                PerfDoctorEnv.Queue(() => StudioPerfDoctor.RunBuild(iKeep, m_bCallstacks, StudioPerfDoctor.ePlay.Scenario, ""));
+            }
+        }
+
+        EditorGUILayout.EndHorizontal();
+        EditorGUILayout.LabelField("빌드 → 봇이 오프라인으로 들어가 지시대로 플레이 → 단계마다 구간을 나눠 잰다 → Claude 가 무엇을 했고 어디가 느렸는지 보고 (몇 분, 그동안 Unity 가 멈춘다)", EditorStyles.wordWrappedMiniLabel);
+        EditorGUILayout.Space(4.0f);
         EditorGUILayout.BeginHorizontal();
         using (new EditorGUI.DisabledScope(bCanRun == false || m_refReport == null))
         {
@@ -464,7 +536,7 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         GUILayout.Label("이 결과 + 코드를 Claude 가 읽고 원인 · 고칠 곳 · 예상 효과를 번호 목록으로 쓴다 (코드는 안 바꾼다)", EditorStyles.wordWrappedMiniLabel);
         EditorGUILayout.EndHorizontal();
 
-        string strAnalysis = StudioPerfAgentBridge.LatestAnalysis();
+        string strAnalysis = m_refReport != null || StudioPerfAgentBridge.LatestAnalysis().Contains("play-") == true ? StudioPerfAgentBridge.LatestAnalysis() : "";
         if (strAnalysis.Length > 0)
         {
             if (strAnalysis != m_strAnalysisPath || File.GetLastWriteTimeUtc(strAnalysis).Ticks != m_lAnalysisTicks)
@@ -475,7 +547,7 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
             }
 
             EditorGUILayout.BeginHorizontal();
-            EditorGUILayout.LabelField($"심화 분석: {Path.GetFileName(strAnalysis)}", EditorStyles.miniBoldLabel);
+            EditorGUILayout.LabelField($"Claude 보고: {Path.GetFileName(strAnalysis)}", EditorStyles.miniBoldLabel);
             if (GUILayout.Button("파일로 열기", EditorStyles.miniButton, GUILayout.Width(80.0f)) == true)
                 EditorUtility.OpenWithDefaultApp(strAnalysis);
 
@@ -521,6 +593,35 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
     }
 
     private long m_lAnalysisTicks = 0;
+    private string m_strInstruction = "";
+
+    // 지시는 파일로 넘긴다 — 명령줄 따옴표 · 줄바꿈 문제를 피한다
+    private static string StartPlay(string _strInstruction)
+    {
+        string strFile = Path.Combine(StudioPerfAgentBridge.AgentDir, $"instruction-{PerfDoctorEnv.Stamp()}.txt");
+        PerfDoctorEnv.Write(strFile, _strInstruction.Trim());
+        return StudioPerfAgentBridge.StartAgent("play", $"-InstructionFile \"{strFile}\"");
+    }
+
+    // 봇이 한 일 — 단계마다 성공 · 실패와 이유
+    private void DrawBot()
+    {
+        PerfBotLog refBot = m_refReport.Bot;
+        if (refBot == null || refBot.Steps == null || refBot.Steps.Count == 0)
+            return;
+
+        SectionTitle($"봇 플레이 — '{refBot.Title}' · {refBot.Seconds:F0}초 · 실패 {refBot.Failed}단계 · 던짐 {refBot.Thrown} · 맞음 {refBot.Landed} · 보스 타격 {refBot.BossHits} · 처치 {refBot.BossKills} · 사망 {refBot.Deaths}{(refBot.Finished == false ? " · 끝까지 못 감" : "")}");
+        for (int i = 0; i < refBot.Steps.Count; ++i)
+        {
+            PerfBotResult refStep = refBot.Steps[i];
+            EditorGUILayout.BeginHorizontal();
+            GUILayout.Label(refStep.Ok == true ? "✓" : "✗", GUILayout.Width(16.0f));
+            GUILayout.Label($"{refStep.Do}{(string.IsNullOrEmpty(refStep.Label) == false ? $" [{refStep.Label}]" : "")}", GUILayout.Width(170.0f));
+            GUILayout.Label($"{refStep.Start:F0}~{refStep.End:F0}초", GUILayout.Width(70.0f));
+            GUILayout.Label(refStep.Message, m_refWrap);
+            EditorGUILayout.EndHorizontal();
+        }
+    }
 
     private void DrawSetup(string _strText, string _strCommand)
     {
@@ -534,8 +635,8 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
 
     private static bool ConfirmFix()
     {
-        string strReplay = StudioPerfDoctor.LatestReplay();
-        string strMeasure = strReplay.Length > 0 ? "고치기 전 · 후를 녹화 재생으로 한 번씩 재서 (각 3~6분, 그동안 Unity 가 멈춘다)" : "녹화가 없어 전 · 후 숫자는 재지 않고";
+        string strScenario = StudioPerfDoctor.LatestScenario();
+        string strMeasure = strScenario.Length > 0 ? $"고치기 전 · 후를 마지막 시나리오({Path.GetFileName(strScenario)})로 봇이 한 번씩 플레이해 재서 (각 몇 분, 그동안 Unity 가 멈춘다)" : "시나리오가 없어 전 · 후 숫자는 재지 않고";
         return EditorUtility.DisplayDialog("성능 진단 — 해결 → PR",
             $"Claude 가 새 브랜치(perf/…)를 origin/feat/wang/tool 에서 따서 코드를 고치고,\n{strMeasure} PR 을 feat/wang/tool 로 올린다.\n\n작업 트리에 커밋 안 한 변경이 있으면 시작하지 않는다. 끝나면 원래 브랜치로 돌아온다.\n머지는 직접 한다.",
             "시작", "취소");

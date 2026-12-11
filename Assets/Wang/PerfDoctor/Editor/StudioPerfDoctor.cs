@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -47,62 +48,70 @@ public static class StudioPerfDoctor
 
     // ───────────── 빌드로 정확하게 ─────────────
 
-    // 입력 녹화 · 재생 — 녹화는 Logs/PerfDoctor/replay/replay-<stamp>.inputtrace (+ .json), 재생은 가장 새 녹화
+    // 플레이: 직접(사람) 또는 시나리오(StudioPerfBot 이 JSON 대로 플레이). 시나리오 · 봇 기록 · 목록은 Logs/PerfDoctor/scenario/
     public enum ePlay
     {
         Human,
-        HumanRecord,
-        Replay,
+        Scenario,
     }
 
-    public const int REPLAY_SEED = 20261211;
-    public const string REPLAY_PREFIX = "replay-";
+    public const string SCENARIO_PREFIX = "scenario-";
+    public const int SCENARIO_MAX_SECONDS = 1200;
 
-    public static string ReplayDir => Path.Combine(PerfDoctorEnv.ReportDir, "replay");
+    public static string ScenarioDir => Path.Combine(PerfDoctorEnv.ReportDir, "scenario");
+    public static string CatalogPath => Path.Combine(ScenarioDir, "catalog.json");
 
-    public static string LatestReplay()
+    public static string LatestScenario()
     {
-        if (Directory.Exists(ReplayDir) == false)
+        if (Directory.Exists(ScenarioDir) == false)
             return "";
 
-        string[] arrFile = Directory.GetFiles(ReplayDir, REPLAY_PREFIX + "*" + StudioPerfReplay.TRACE_EXT);
-        Array.Sort(arrFile, StringComparer.Ordinal);
-        for (int i = arrFile.Length - 1; i >= 0; --i)
+        string[] arrFile = Directory.GetFiles(ScenarioDir, SCENARIO_PREFIX + "*.json");
+        List<string> listScenario = new List<string>();
+        for (int i = 0; i < arrFile.Length; ++i)
         {
-            if (File.Exists(arrFile[i] + StudioPerfReplay.INFO_SUFFIX) == true)
-                return arrFile[i];
+            if (arrFile[i].EndsWith(BOT_LOG_SUFFIX, StringComparison.Ordinal) == false)
+                listScenario.Add(arrFile[i]);
         }
 
-        return "";
+        listScenario.Sort(StringComparer.Ordinal);
+        return listScenario.Count > 0 ? listScenario[listScenario.Count - 1] : "";
+    }
+
+    public const string BOT_LOG_SUFFIX = ".botlog.json";
+
+    public static string BotLogPath(string _strScenario)
+    {
+        return Path.ChangeExtension(_strScenario, null) + BOT_LOG_SUFFIX;
     }
 
     public static PerfDoctorResult RunBuild(int _iSeconds, bool _bCallstacks)
     {
-        return RunBuild(_iSeconds, _bCallstacks, ePlay.Human);
+        return RunBuild(_iSeconds, _bCallstacks, ePlay.Human, "");
     }
 
-    public static PerfDoctorResult RunBuild(int _iSeconds, bool _bCallstacks, ePlay _ePlay)
+    public static PerfDoctorResult RunBuild(int _iSeconds, bool _bCallstacks, ePlay _ePlay, string _strScenario)
     {
         int iSeconds = Mathf.Clamp(_iSeconds, 8, 600);
         string strPlayArgs = "";
         string strPlayNote = PerfDoctorEnv.HasBot == true ? "봇" : "직접";
-        if (_ePlay == ePlay.Replay)
+        string strBotLog = "";
+        PerfBotScenario refScenario = null;
+        if (_ePlay == ePlay.Scenario)
         {
-            string strReplay = LatestReplay();
-            PerfReplayInfo refInfo = strReplay.Length > 0 ? StudioPerfReplay.ReadInfo(strReplay) : null;
-            if (refInfo == null)
-                return Fail(ReportPath(PerfDoctorEnv.Stamp()), "재생할 녹화가 없다 — 먼저 '직접 플레이 + 녹화' 로 한 번 플레이한다");
+            string strScenario = string.IsNullOrEmpty(_strScenario) == false ? _strScenario : LatestScenario();
+            refScenario = File.Exists(strScenario) == true ? ReadJson<PerfBotScenario>(strScenario) : null;
+            if (refScenario == null)
+                return Fail(ReportPath(PerfDoctorEnv.Stamp()), $"시나리오가 없다 — {PerfDoctorEnv.Relative(ScenarioDir)} 에 scenario-*.json 이 필요하다 (진단 창 'Claude 가 플레이' 가 만든다)");
 
-            // 재생이 끝나면 게임이 스스로 닫힌다 — 측정 초는 넉넉한 안전선
-            iSeconds = Mathf.Clamp(Mathf.CeilToInt(refInfo.Seconds) + 60, 8, 1200);
-            strPlayArgs = $" {StudioPerfReplay.ARG_REPLAY} \"{strReplay}\" {StudioPerfReplay.ARG_SEED} {(refInfo.Seed != 0 ? refInfo.Seed : REPLAY_SEED)}";
-            strPlayNote = $"녹화 재생({Path.GetFileNameWithoutExtension(strReplay)} · {refInfo.Seconds:F0}초)";
-        }
-        else if (_ePlay == ePlay.HumanRecord)
-        {
-            string strRecord = Path.Combine(ReplayDir, $"{REPLAY_PREFIX}{PerfDoctorEnv.Stamp()}{StudioPerfReplay.TRACE_EXT}");
-            strPlayArgs = $" {StudioPerfReplay.ARG_RECORD} \"{strRecord}\" {StudioPerfReplay.ARG_SEED} {REPLAY_SEED}";
-            strPlayNote = "직접 + 녹화";
+            // 봇이 다 끝나면 게임을 스스로 닫는다 — 측정 초는 넉넉한 안전선
+            iSeconds = SCENARIO_MAX_SECONDS;
+            strBotLog = BotLogPath(strScenario);
+            if (File.Exists(strBotLog) == true)
+                File.Delete(strBotLog);
+
+            strPlayArgs = $" {StudioPerfBot.ARG_SCENARIO} \"{strScenario}\" {StudioPerfBot.ARG_LOG} \"{strBotLog}\" {StudioPerfBot.ARG_CATALOG} \"{CatalogPath}\"";
+            strPlayNote = $"봇 시나리오 '{refScenario.Title}'";
         }
 
         string strStamp = PerfDoctorEnv.Stamp();
@@ -136,6 +145,14 @@ public static class StudioPerfDoctor
             PerfCensus refScene = ReadJson<PerfCensus>(arrScene[i]);
             if (refScene != null)
                 refReport.CensusScenes.Add(refScene);
+        }
+
+        if (strBotLog.Length > 0)
+        {
+            refReport.Bot = ReadJson<PerfBotLog>(strBotLog) ?? new PerfBotLog { Title = refScenario.Title, Instruction = refScenario.Instruction };
+            refReport.BotLogPath = PerfDoctorEnv.Relative(strBotLog);
+            if (refReport.Bot.Finished == false)
+                refReport.Notes += (refReport.Notes.Length > 0 ? "\n" : "") + "봇이 시나리오를 끝내지 못하고 게임이 닫혔다 — 봇 기록의 마지막 단계를 본다";
         }
         if (refReport.Capture.Callstacks == true)
             refReport.Notes = "GC 할당 콜스택을 기록했다 — 할당이 많은 곳은 실제보다 조금 느리게 잡힌다";

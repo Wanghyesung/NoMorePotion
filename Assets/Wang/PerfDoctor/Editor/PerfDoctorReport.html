@@ -105,6 +105,9 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: ri
   <div class="note" id="notes"></div>
   <div class="tiles" id="tiles"></div>
 
+  <h2 id="segTitle" hidden>구간별 — 기록 중에 적은 이름</h2>
+  <div class="card tablewrap" id="segTable" hidden></div>
+
   <h2>진단 — 무엇이 문제이고 어떻게 고치나</h2>
   <div id="findings"></div>
 
@@ -319,6 +322,11 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: ri
     svg.appendChild(sv("path", { d: line, fill: "none", stroke: v("--text-primary"), "stroke-width": 1, "stroke-opacity": 0.35 }));
     refLine(svg, L, PW, T + PH - R.TargetMs / max * PH, "목표 " + ms(R.TargetMs));
     if (R.HitchMs < max) refLine(svg, L, PW, T + PH - R.HitchMs / max * PH, "끊김 " + ms(R.HitchMs));
+    (SER.MarkFrames || []).forEach(function (mf, mi) {
+      var mx = L + PW * mf / n;
+      svg.appendChild(sv("line", { x1: mx, x2: mx, y1: T, y2: T + PH, stroke: v("--text-primary"), "stroke-width": 1, "stroke-dasharray": "3 3" }));
+      var mt = sv("text", { x: mx + 3, y: T + 24, "font-size": 11, fill: v("--text-primary") }); mt.textContent = (SER.MarkLabels || [])[mi] || ""; svg.appendChild(mt);
+    });
     var xt = sv("text", { x: L, y: H - 4, "font-size": 11, fill: v("--text-secondary") }); xt.textContent = "프레임 0"; svg.appendChild(xt);
     var xe = sv("text", { x: L + PW, y: H - 4, "text-anchor": "end", "font-size": 11, fill: v("--text-secondary") }); xe.textContent = (n - 1) + ""; svg.appendChild(xe);
     var cross = sv("line", { y1: T, y2: T + PH, stroke: v("--text-secondary"), "stroke-width": 1, visibility: "hidden" }); svg.appendChild(cross);
@@ -429,6 +437,17 @@ td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: ri
       tb.appendChild(tr);
     });
     box.appendChild(tb);
+  }
+
+  var segs = R.Segments || [];
+  if (segs.length) {
+    document.getElementById("segTitle").hidden = false; document.getElementById("segTable").hidden = false;
+    var segMax = 0; segs.forEach(function (sg) { segMax = Math.max(segMax, sg.P95Ms); });
+    var segRows = segs.map(function (sg) {
+      var tops = (sg.TopNames || []).slice(0, 3).map(function (nm, ti) { return nm + " " + ms(sg.TopAvgMs[ti]); }).join(" · ");
+      return { bar: sg.P95Ms, cells: [sg.Label, { text: sg.Seconds.toFixed(1) + "초", num: true }, { text: ms(sg.P50Ms) + " · " + Math.round(sg.Fps) + "fps", num: true }, { text: ms(sg.P95Ms), num: true }, { text: ms(sg.MaxMs), num: true }, { text: sg.Hitches + "", num: true }, { text: bytes(sg.GcAvgBytes), num: true }, { text: tops }] };
+    });
+    table("segTable", ["구간", "시간", "보통", "느린 5% (p95)", "최대", "끊김", "GC/프레임", "가장 비싼 곳 (프레임당)"], segRows, 3, segMax);
   }
 
   var gcRows = (R.GcTop || []).map(function (g) {

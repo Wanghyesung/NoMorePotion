@@ -178,6 +178,36 @@ public static partial class StudioPerfRules
         _listOut.Add(refFind);
     }
 
+    // ───────────── 봇 플레이 ─────────────
+
+    // 봇이 못 한 단계는 숫자보다 먼저 봐야 한다 — 그 구간의 숫자는 의도한 플레이가 아니다
+    private static void BotFindings(PerfDoctorReport _refReport, List<PerfDoctorFinding> _listOut)
+    {
+        PerfBotLog refBot = _refReport.Bot;
+        if (refBot == null || refBot.Steps == null || refBot.Steps.Count == 0)
+            return;
+
+        StringBuilder refCause = new StringBuilder();
+        for (int i = 0; i < refBot.Steps.Count; ++i)
+        {
+            PerfBotResult refStep = refBot.Steps[i];
+            if (refStep.Ok == false)
+                AppendLine(refCause, $"{refStep.Index}. {refStep.Do}{(string.IsNullOrEmpty(refStep.Label) == false ? $" [{refStep.Label}]" : "")} — {refStep.Message}");
+        }
+
+        bool bBad = refBot.Failed > 0 || refBot.Finished == false;
+        _listOut.Add(new PerfDoctorFinding
+        {
+            Severity = bBad == true ? SEV_WARNING : SEV_INFO,
+            Area = "봇",
+            Title = bBad == true ? $"봇이 시나리오의 {refBot.Failed}단계를 못 했다{(refBot.Finished == false ? " (끝까지 못 감)" : "")}" : $"봇이 시나리오 '{refBot.Title}' 를 끝까지 플레이했다",
+            Evidence = $"{refBot.Steps.Count}단계 · {refBot.Seconds:F0}초 · 던짐 {refBot.Thrown} · 떨어짐 {refBot.Landed} · 마심 {refBot.Drunk} · 보스 타격 {refBot.BossHits} · 처치 {refBot.BossKills} · 사망 {refBot.Deaths} · 부활 {refBot.Respawns}",
+            Cause = refCause.Length > 0 ? refCause.ToString() : "모든 단계 성공",
+            Fix = bBad == true ? "실패한 단계의 이유를 보고 시나리오를 고친다 (목표 이름 · 포션 이름은 Logs/PerfDoctor/scenario/catalog.json)\n그 구간 숫자는 의도한 플레이가 아니니 비교에서 뺀다" : "구간별 표에서 단계마다 숫자를 본다",
+            Impact = bBad == true ? 50.0f : 0.0f,
+        });
+    }
+
     // ───────────── ③ 생성 출처 ─────────────
 
     private static void AnnotateSpawns(PerfDoctorReport _refReport)

@@ -17,7 +17,8 @@ using Debug = UnityEngine.Debug;
 public sealed class PerfAgentRequest
 {
     public string Id = "";
-    public string Mode = "replay";
+    public string Mode = "scenario";
+    public string Scenario = "";
     public int Seconds = 60;
     public bool Refreshed;
 }
@@ -56,6 +57,7 @@ public sealed class PerfAgentDone
     public int Critical;
     public int Warning;
     public List<PerfAgentDoneSegment> Segments = new List<PerfAgentDoneSegment>();
+    public PerfBotLog Bot = new PerfBotLog();
 }
 
 [Serializable]
@@ -64,9 +66,11 @@ public sealed class PerfAgentStatus
     public string Mode = "";
     public string State = "";
     public string Message = "";
+    public string Detail = "";
     public string Output = "";
     public string PrUrl = "";
     public string Updated = "";
+    public string Since = "";
     public int Pid;
 }
 
@@ -74,7 +78,7 @@ public sealed class PerfAgentStatus
             StudioPerfAgentBridge
 기능 : 진단 도구 ↔ Claude 에이전트 다리
        ① 요청 파일 감시: 에이전트가 requests/<id>.request.json 을 두면 (컴파일 · 플레이 · 다른 진단이 없을 때)
-          한 번 AssetDatabase.Refresh(브랜치가 바뀌었을 수 있다) → 진단(기본: 녹화 재생) → <id>.done.json
+          한 번 AssetDatabase.Refresh(브랜치가 바뀌었을 수 있다) → 진단(기본: 시나리오 — 봇이 플레이) → <id>.done.json
        ② 배치 모드 입구: Unity 가 꺼져 있으면 스크립트가 Unity.exe -batchmode -executeMethod StudioPerfAgentBridge.Cli 로 같은 일을 한다
        ③ 에이전트 실행: 진단 창 버튼 → powershell perf-agent.ps1 -Mode analyze|fix|watch|schedule (창 없이 · 결과는 status.json)
        ④ PR 댓글 자동 확인: 켜 두면 Unity 가 열려 있는 동안 WATCH_MINUTES 마다 -Mode watch
@@ -173,7 +177,7 @@ public static class StudioPerfAgentBridge
             PerfDoctorEnv.Quiet = true;
             try
             {
-                PerfDoctorResult refResult = Run(refRequest.Mode, refRequest.Seconds);
+                PerfDoctorResult refResult = Run(refRequest.Mode, refRequest.Seconds, refRequest.Scenario);
                 WriteDone(refRequest.Id, refResult);
                 return refResult;
             }
@@ -184,10 +188,10 @@ public static class StudioPerfAgentBridge
         });
     }
 
-    private static PerfDoctorResult Run(string _strMode, int _iSeconds)
+    private static PerfDoctorResult Run(string _strMode, int _iSeconds, string _strScenario)
     {
-        StudioPerfDoctor.ePlay ePlay = _strMode == "replay" ? StudioPerfDoctor.ePlay.Replay : StudioPerfDoctor.ePlay.Human;
-        return StudioPerfDoctor.RunBuild(Mathf.Max(8, _iSeconds), true, ePlay);
+        StudioPerfDoctor.ePlay ePlay = _strMode == "scenario" ? StudioPerfDoctor.ePlay.Scenario : StudioPerfDoctor.ePlay.Human;
+        return StudioPerfDoctor.RunBuild(Mathf.Max(8, _iSeconds), true, ePlay, _strScenario ?? "");
     }
 
     private static void WriteDone(string _strId, PerfDoctorResult _refResult)
@@ -214,6 +218,7 @@ public static class StudioPerfAgentBridge
             refDone.TotalEndMB = refS.TotalEndMB;
             refDone.Critical = refS.Critical;
             refDone.Warning = refS.Warning;
+            refDone.Bot = refReport.Bot ?? new PerfBotLog();
             for (int i = 0; i < refReport.Segments.Count; ++i)
             {
                 PerfDoctorSegment refSeg = refReport.Segments[i];
@@ -226,18 +231,19 @@ public static class StudioPerfAgentBridge
 
     // ───────────── ② 배치 모드 입구 ─────────────
 
-    // Unity.exe -batchmode -projectPath <프로젝트> -executeMethod StudioPerfAgentBridge.Cli -doctorRequestId <id> [-doctorMode replay|build] [-doctorSeconds N]
+    // Unity.exe -batchmode -projectPath <프로젝트> -executeMethod StudioPerfAgentBridge.Cli -doctorRequestId <id> [-doctorMode scenario|build] [-doctorScenario <파일>] [-doctorSeconds N]
     public static void Cli()
     {
         string[] arrArg = Environment.GetCommandLineArgs();
-        string strId = StudioPerfReplay.ReadArg(arrArg, ARG_REQUEST);
-        string strMode = StudioPerfReplay.ReadArg(arrArg, ARG_MODE);
-        int.TryParse(StudioPerfReplay.ReadArg(arrArg, ARG_SECONDS), out int iSeconds);
+        string strId = StudioPerfBot.ReadArg(arrArg, ARG_REQUEST);
+        string strMode = StudioPerfBot.ReadArg(arrArg, ARG_MODE);
+        string strScenario = StudioPerfBot.ReadArg(arrArg, StudioPerfBot.ARG_SCENARIO);
+        int.TryParse(StudioPerfBot.ReadArg(arrArg, ARG_SECONDS), out int iSeconds);
         if (strId.Length == 0)
             strId = "cli-" + PerfDoctorEnv.Stamp();
 
         PerfDoctorEnv.Quiet = true;
-        PerfDoctorResult refResult = Run(strMode.Length > 0 ? strMode : "replay", iSeconds > 0 ? iSeconds : StudioPerfDoctor.DEFAULT_SECONDS);
+        PerfDoctorResult refResult = Run(strMode.Length > 0 ? strMode : "scenario", iSeconds > 0 ? iSeconds : StudioPerfDoctor.DEFAULT_SECONDS, strScenario);
         WriteDone(strId, refResult);
         EditorApplication.Exit(string.IsNullOrEmpty(refResult.ReportPath) == false && File.Exists(refResult.ReportPath) == true ? 0 : 1);
     }
@@ -320,12 +326,25 @@ public static class StudioPerfAgentBridge
         if (Directory.Exists(AgentDir) == false)
             return "";
 
-        string[] arrFile = Directory.GetFiles(AgentDir, "analysis-*.md");
-        if (arrFile.Length == 0)
-            return "";
+        // 심화 분석(analysis-*) · 플레이 보고(play-*) 중 가장 새 것
+        string strBest = "";
+        DateTime tBest = DateTime.MinValue;
+        string[] arrPattern = { "analysis-*.md", "play-*.md" };
+        for (int p = 0; p < arrPattern.Length; ++p)
+        {
+            string[] arrFile = Directory.GetFiles(AgentDir, arrPattern[p]);
+            for (int i = 0; i < arrFile.Length; ++i)
+            {
+                DateTime tWrite = File.GetLastWriteTimeUtc(arrFile[i]);
+                if (tWrite > tBest)
+                {
+                    tBest = tWrite;
+                    strBest = arrFile[i];
+                }
+            }
+        }
 
-        Array.Sort(arrFile, StringComparer.Ordinal);
-        return arrFile[arrFile.Length - 1];
+        return strBest;
     }
 
     // ───────────── 설치 확인 ─────────────

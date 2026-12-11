@@ -129,6 +129,7 @@ public static partial class StudioPerfRules
         GrowthFindings(_refReport, listOut);
         SceneLoadFindings(_refReport, listOut);
         SpawnFindings(_refReport, listOut);
+        BotFindings(_refReport, listOut);
         AssetFindings(_refReport, listOut);
         MaterialInstanceFinding(_refReport, listOut);
 

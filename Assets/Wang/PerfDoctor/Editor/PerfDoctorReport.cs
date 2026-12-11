@@ -37,6 +37,8 @@ public sealed class PerfDoctorReport
     public PerfCensus CensusEnd = new PerfCensus();
     public List<PerfCensus> CensusScenes = new List<PerfCensus>();
     public List<PerfDoctorSpawn> SpawnTop = new List<PerfDoctorSpawn>();
+    public PerfBotLog Bot = new PerfBotLog();
+    public string BotLogPath = "";
     public PerfCaptureInfo Capture = new PerfCaptureInfo();
 }
 
