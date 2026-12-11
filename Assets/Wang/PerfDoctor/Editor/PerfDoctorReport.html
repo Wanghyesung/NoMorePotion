@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>성능 진단</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface-1: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11,11,11,0.10);
+  --s1: #257de0; --s2: #f47230; --s3: #00b894; --s4: #f2a600;
+  --s5: #ee7fac; --s6: #008a17; --s7: #6a4ce2; --s8: #ec4647; --s9: #c2c2c2;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d; --info: #8a8a8a;
+  --wash: rgba(128,128,128,0.10);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+    --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263; --s9: #5a5a5a;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --s1: #338ced; --s2: #e76624; --s3: #00a888; --s4: #d28e05;
+  --s5: #e24d8b; --s6: #0aac23; --s7: #9887ef; --s8: #eb6263; --s9: #5a5a5a;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--page); color: var(--text-primary); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", "Malgun Gothic", sans-serif; min-height: 100vh; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 60px; }
+h1 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
+h2 { font-size: 16px; margin: 32px 0 10px; font-weight: 600; }
+.sub { color: var(--text-secondary); font-size: 13px; }
+.note { color: var(--text-secondary); font-size: 12px; margin-top: 6px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 18px; }
+.tile .label { color: var(--text-secondary); font-size: 12px; display: flex; gap: 6px; align-items: center; }
+.tile .value { font-size: 20px; font-weight: 600; margin-top: 2px; }
+.tile .hint { color: var(--text-secondary); font-size: 12px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-weight: 600; padding: 1px 8px 1px 6px; border-radius: 999px; color: var(--text-primary); background: var(--wash); white-space: nowrap; }
+.chip .dot { width: 14px; height: 14px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; color: #fff; }
+.chip.good .dot { background: var(--good); }
+.chip.warning .dot { background: var(--warning); color: #0b0b0b; }
+.chip.critical .dot { background: var(--critical); }
+.chip.info .dot { background: var(--info); }
+.finding { margin-top: 10px; border-left: 4px solid var(--info); }
+.finding.critical { border-left-color: var(--critical); }
+.finding.warning { border-left-color: var(--warning); }
+.finding.good { border-left-color: var(--good); }
+.finding h3 { font-size: 15px; margin: 6px 0 8px; font-weight: 600; }
+.finding .head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.finding .area { color: var(--text-secondary); font-size: 12px; }
+.finding dl { margin: 0; display: grid; grid-template-columns: 74px 1fr; gap: 4px 10px; }
+.finding dt { color: var(--text-secondary); font-size: 12px; padding-top: 2px; }
+.finding dd { margin: 0; }
+.finding ol { margin: 0; padding-left: 18px; }
+.links { list-style: none; margin: 8px 0 0; padding: 0; }
+.links li { font-size: 12px; margin-top: 3px; }
+.links .path { font-family: ui-monospace, Consolas, monospace; color: var(--text-primary); }
+code, .code { font-family: ui-monospace, Consolas, "D2Coding", monospace; font-size: 12px; background: var(--wash); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart svg:focus { outline: 2px solid var(--s1); outline-offset: 2px; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 8px; font-size: 12px; color: var(--text-secondary); }
+.legend span.key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.legend b { color: var(--text-primary); font-weight: 600; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,0.15); min-width: 170px; display: none; z-index: 5; }
+.tip .t { color: var(--text-secondary); margin-bottom: 4px; }
+.tip .row { display: flex; align-items: center; gap: 6px; }
+.tip .row .k { width: 12px; height: 2px; border-radius: 1px; }
+.tip .row .v { font-weight: 600; min-width: 52px; font-variant-numeric: tabular-nums; }
+.tip .row .n { color: var(--text-secondary); }
+.tip .sep { border-top: 1px solid var(--grid); margin: 5px 0; }
+.multiples { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.multiples .card h4 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+.multiples .card .sub { font-size: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; color: var(--text-secondary); font-weight: 500; font-size: 12px; border-bottom: 1px solid var(--axis); padding: 6px 8px; position: sticky; top: 0; background: var(--surface-1); }
+td { border-bottom: 1px solid var(--grid); padding: 6px 8px; vertical-align: top; overflow-wrap: anywhere; }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.bar { height: 6px; border-radius: 0 3px 3px 0; background: var(--s1); margin-top: 4px; min-width: 2px; }
+.tablewrap { max-height: 460px; overflow: auto; }
+.toggle { font-size: 12px; color: var(--text-secondary); background: none; border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px; cursor: pointer; margin-left: 8px; }
+.empty { color: var(--text-secondary); font-size: 13px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 800px) { .grid2 { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="viz-root">
+<div class="wrap" id="app">
+  <h1 id="title">성능 진단</h1>
+  <div class="sub" id="meta"></div>
+  <div class="note" id="notes"></div>
+  <div class="tiles" id="tiles"></div>
+
+  <h2>진단 — 무엇이 문제이고 어떻게 고치나</h2>
+  <div id="findings"></div>
+
+  <h2>프레임 시간 — 어디에 시간을 썼나 <button class="toggle" id="catTableBtn" type="button">표로 보기</button></h2>
+  <div class="card">
+    <div class="legend" id="frameLegend"></div>
+    <div class="chart" id="frameChart"></div>
+    <div class="note">프레임마다 범주별 자기 시간을 쌓았다. 막대 한 칸에 여러 프레임이 겹치면 가장 느린 프레임을 그린다. 회색 구간은 준비(로딩) 구간으로 통계에서 뺐다. ← → 키로도 움직인다.</div>
+    <div id="catTable" hidden></div>
+  </div>
+
+  <h2>GC 할당 — 프레임마다 만든 쓰레기</h2>
+  <div class="card">
+    <div class="chart" id="gcChart"></div>
+    <div class="note" id="gcNote"></div>
+  </div>
+
+  <h2>메모리 · 그리기 — 시간에 따라 (각자 축)</h2>
+  <div class="multiples" id="multiples"></div>
+
+  <h2>GC 를 만드는 곳</h2>
+  <div class="card tablewrap" id="gcTable"></div>
+
+  <h2>CPU 를 쓰는 곳 (자기 시간, 대기 제외)</h2>
+  <div class="card tablewrap" id="cpuTable"></div>
+
+  <div class="grid2">
+    <div>
+      <h2>메모리 상위 에셋 (끝날 때)</h2>
+      <div class="card tablewrap" id="assetTable"></div>
+    </div>
+    <div>
+      <h2>늘어난 오브젝트 · 종류별 합계</h2>
+      <div class="card tablewrap" id="growthTable"></div>
+    </div>
+  </div>
+
+  <div class="note" id="footer" style="margin-top:28px"></div>
+</div>
+</div>
+
+<script id="perf-data" type="application/json">/*__PERF_DATA__*/null</script>
+<script>
+(function () {
+  "use strict";
+  var raw = document.getElementById("perf-data").textContent;
+  var R = null;
+  try { R = JSON.parse(raw); } catch (e) { R = null; }
+  if (!R) { document.getElementById("meta").textContent = "데이터가 없다 — Unity 의 성능 진단이 만든 파일인지 확인"; return; }
+
+  var SVGNS = "http://www.w3.org/2000/svg";
+  var S = R.Stats, SER = R.Series, CATS = R.Categories || [];
+  var NCAT = CATS.length;
+  var WARM = R.WarmupFrames || 0;
+  var css = getComputedStyle(document.querySelector(".viz-root"));
+  function v(name) { return css.getPropertyValue(name).trim(); }
+  var CAT_COLOR = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8", "--s9"];
+
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = text; return e; }
+  function sv(tag, attrs) { var e = document.createElementNS(SVGNS, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); return e; }
+  function ms(x) { return (x || 0).toFixed(1) + "ms"; }
+  function bytes(b) { b = b || 0; if (b >= 1048576) return (b / 1048576).toFixed(1) + "MB"; if (b >= 1024) return (b / 1024).toFixed(1) + "KB"; return Math.round(b) + "B"; }
+  function niceMax(x) { if (x <= 0) return 1; var p = Math.pow(10, Math.floor(Math.log10(x))); var m = x / p; var n = m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10; return n * p; }
+  function fmtTick(x) { if (x >= 10000) return (x / 1000).toFixed(0) + "K"; if (x >= 100) return Math.round(x).toLocaleString(); if (x >= 10) return x.toFixed(0); return (Math.round(x * 10) / 10).toString(); }
+  function level(val, warn, bad) { return val >= bad ? "critical" : val > warn ? "warning" : "good"; }
+  // GC: 매 프레임 도는 할당(프레임의 20% 이상)만 평균으로 판정 — 드문 한 번짜리는 크기(1MB)로만 (진단 규칙과 같은 기준)
+  function gcLevel() { return S.GcFramesPct >= 20 ? level(S.GcAvgBytes, 0.5, 4096) : S.GcMaxBytes >= 1048576 ? "warning" : "good"; }
+  function pct(p) { return (p > 0 && p < 1 ? p.toFixed(1) : Math.round(p)) + "%"; }
+  var WORD = { critical: "문제", warning: "주의", info: "참고", good: "좋음" };
+  var ICON = { critical: "✕", warning: "!", info: "i", good: "✓" };
+  function chip(sev) { var c = el("span", "chip " + sev); var d = el("span", "dot", ICON[sev]); c.appendChild(d); c.appendChild(document.createTextNode(WORD[sev])); return c; }
+
+  // ── 머리 ──
+  document.title = "성능 진단 — " + R.Project;
+  document.getElementById("title").textContent = "성능 진단 — " + R.Project;
+  var analyzed = R.Frames - WARM;
+  document.getElementById("meta").textContent = R.Created + " · " + (R.Mode === "build" ? "빌드" : "에디터") + " · " + R.Source + " · 분석 " + analyzed + " 프레임 / " + R.Seconds.toFixed(1) + "초 · 목표 " + ms(R.TargetMs) + " (" + Math.round(1000 / R.TargetMs) + "fps)";
+  var cap = R.Capture || {};
+  var notes = [];
+  if (R.Notes) notes.push(R.Notes.split("\n").join(" — "));
+  if (cap.Gpu) notes.push("측정 PC: " + cap.Cpu + " · " + cap.Gpu + " · RAM " + Math.round((cap.SystemMemoryMB || 0) / 1024) + "GB" + (cap.ScreenWidth ? " · 창 " + cap.ScreenWidth + "×" + cap.ScreenHeight : "") + (cap.VSync ? " · VSync " + cap.VSync : ""));
+  document.getElementById("notes").textContent = notes.join(" — ");
+
+  // ── 타일 ──
+  var heapGrow = S.HeapEndMB - S.HeapStartMB;
+  var tiles = [
+    ["보통 프레임 (p50)", ms(S.FrameP50Ms), Math.round(S.Fps) + "fps", level(S.FrameP50Ms, R.TargetMs * 1.02, R.TargetMs * 1.5)],
+    ["느린 5% (p95)", ms(S.FrameP95Ms), "p99 " + ms(S.FrameP99Ms), level(S.FrameP95Ms, R.TargetMs * 1.05, R.TargetMs * 1.5)],
+    ["끊김", S.Hitches + "번", "가장 긴 프레임 " + ms(S.FrameMaxMs), level(S.Hitches, 0.5, 6)],
+    ["GC 할당 / 프레임", bytes(S.GcAvgBytes), pct(S.GcFramesPct) + " 프레임에서 · 최대 " + bytes(S.GcMaxBytes), gcLevel()],
+    ["GC 수거", S.GcCollects + "번", ms(S.GcCollectMs) + " 걸림", level(S.GcCollects, 0.5, 3)],
+    ["관리 힙", S.HeapEndMB.toFixed(1) + "MB", (heapGrow >= 0 ? "+" : "") + heapGrow.toFixed(1) + "MB 늘었다", level(heapGrow, 2, 10)],
+    ["전체 메모리", Math.round(S.TotalEndMB) + "MB", "텍스처 " + S.TextureMB.toFixed(0) + "MB · 메시 " + S.MeshMB.toFixed(0) + "MB", level(S.TotalEndMB - S.TotalStartMB, 20, 50)],
+    ["드로우콜", Math.round(S.DrawCallsAvg).toLocaleString(), "SetPass " + Math.round(S.SetPassAvg) + " · 삼각형 " + Math.round(S.TrianglesAvg / 1000) + "K", level(Math.max(S.DrawCallsAvg, S.BatchesAvg), 1000, 2000)]
+  ];
+  var tileBox = document.getElementById("tiles");
+  tiles.forEach(function (t) {
+    var c = el("div", "card tile");
+    var l = el("div", "label"); l.appendChild(chip(t[3])); l.appendChild(document.createTextNode(t[0]));
+    c.appendChild(l); c.appendChild(el("div", "value", t[1])); c.appendChild(el("div", "hint", t[2]));
+    tileBox.appendChild(c);
+  });
+
+  // ── 진단 카드 ──
+  var fBox = document.getElementById("findings");
+  (R.Findings || []).forEach(function (f) {
+    var c = el("div", "card finding " + f.Severity);
+    var head = el("div", "head"); head.appendChild(chip(f.Severity)); head.appendChild(el("span", "area", f.Area));
+    c.appendChild(head);
+    c.appendChild(el("h3", null, f.Title));
+    var dl = el("dl");
+    function row(k, val) { if (!val) return; dl.appendChild(el("dt", null, k)); dl.appendChild(el("dd", null, val)); }
+    row("근거", f.Evidence);
+    row("원인", f.Cause);
+    if (f.Fix) {
+      dl.appendChild(el("dt", null, "개선 방향"));
+      var dd = el("dd"); var ol = el("ol");
+      f.Fix.split("\n").forEach(function (s) { if (s.trim()) ol.appendChild(el("li", null, s)); });
+      dd.appendChild(ol); dl.appendChild(dd);
+    }
+    c.appendChild(dl);
+    if (f.Links && f.Links.length) {
+      var ul = el("ul", "links");
+      f.Links.forEach(function (lk) {
+        var li = el("li");
+        li.appendChild(el("span", "path", lk.Path ? (lk.Path + (lk.Line > 0 ? ":" + lk.Line : "")) : lk.Label));
+        if (lk.Path && lk.Label && lk.Line === 0) li.appendChild(document.createTextNode(" · " + lk.Label));
+        if (lk.Code) { li.appendChild(document.createTextNode("  ")); li.appendChild(el("code", null, lk.Code)); }
+        ul.appendChild(li);
+      });
+      c.appendChild(ul);
+    }
+    fBox.appendChild(c);
+  });
+  if (!(R.Findings || []).length) fBox.appendChild(el("div", "empty", "진단 결과가 없다"));
+
+  // ── 공통: 칸 나누기 (가장 큰 값의 프레임을 고른다 — 튄 곳이 사라지지 않게) ──
+  function buckets(arr, n) {
+    var out = []; var len = arr.length; n = Math.min(n, len);
+    for (var b = 0; b < n; b++) {
+      var from = Math.floor(b * len / n), to = Math.max(from + 1, Math.floor((b + 1) * len / n));
+      var best = from;
+      for (var i = from; i < to && i < len; i++) if (arr[i] > arr[best]) best = i;
+      out.push(best);
+    }
+    return out;
+  }
+
+  function axes(svg, x0, y0, w, h, max, unit, ticks) {
+    for (var i = 0; i <= ticks; i++) {
+      var val = max * i / ticks, y = y0 + h - h * i / ticks;
+      svg.appendChild(sv("line", { x1: x0, x2: x0 + w, y1: y, y2: y, stroke: i === 0 ? v("--axis") : v("--grid"), "stroke-width": 1 }));
+      var t = sv("text", { x: x0 - 6, y: y + 4, "text-anchor": "end", "font-size": 11, fill: v("--text-secondary") });
+      t.textContent = fmtTick(val) + (i === ticks ? unit : "");
+      svg.appendChild(t);
+    }
+  }
+
+  function refLine(svg, x0, w, y, label) {
+    svg.appendChild(sv("line", { x1: x0, x2: x0 + w, y1: y, y2: y, stroke: v("--text-secondary"), "stroke-width": 1 }));
+    var t = sv("text", { x: x0 + w - 4, y: y - 4, "text-anchor": "end", "font-size": 11, fill: v("--text-secondary") });
+    t.textContent = label; svg.appendChild(t);
+  }
+
+  function tipAt(box, tip, px, py) {
+    var bw = box.clientWidth; tip.style.display = "block";
+    var tw = tip.offsetWidth; var x = px + 14; if (x + tw > bw) x = px - tw - 14;
+    tip.style.left = Math.max(0, x) + "px"; tip.style.top = Math.max(0, py - 10) + "px";
+  }
+
+  function tipRow(tip, color, value, name) {
+    var r = el("div", "row"); var k = el("span", "k"); k.style.background = color;
+    r.appendChild(k); r.appendChild(el("span", "v", value)); r.appendChild(el("span", "n", name)); tip.appendChild(r);
+  }
+
+  // ── 프레임 그래프 (범주 쌓은 막대) ──
+  (function () {
+    var box = document.getElementById("frameChart");
+    var legend = document.getElementById("frameLegend");
+    for (var c = 0; c < NCAT; c++) {
+      var it = el("span"); var key = el("span", "key"); key.style.background = v(CAT_COLOR[c]);
+      it.appendChild(key); it.appendChild(document.createTextNode(CATS[c] + " ")); it.appendChild(el("b", null, (R.CategoryAvg[c] ? R.CategoryAvg[c].AvgMs : 0).toFixed(1) + "ms"));
+      legend.appendChild(it);
+    }
+    var W = 1100, H = 260, L = 46, T = 10, PW = W - L - 10, PH = H - T - 24;
+    var frames = SER.FrameMs; var n = frames.length; if (!n) return;
+    var max = niceMax(Math.max(R.TargetMs * 2, S.FrameP99Ms * 1.15, R.HitchMs * 1.05));
+    var svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", tabindex: 0, "aria-label": "프레임 시간 그래프 — 범주별 쌓은 막대" });
+    axes(svg, L, T, PW, PH, max, "ms", 4);
+    if (WARM > 0) {
+      var ww = PW * WARM / n;
+      svg.appendChild(sv("rect", { x: L, y: T, width: ww, height: PH, fill: v("--wash") }));
+      var wt = sv("text", { x: L + 4, y: T + 12, "font-size": 11, fill: v("--text-secondary") }); wt.textContent = "준비"; svg.appendChild(wt);
+    }
+    var idx = buckets(frames, PW);
+    var bw = PW / idx.length; var gap = bw >= 4 ? 1 : 0;
+    var paths = [];
+    for (c = 0; c < NCAT; c++) paths.push("");
+    for (var b = 0; b < idx.length; b++) {
+      var f = idx[b], cum = 0, x0 = L + b * bw, x1 = x0 + Math.max(0.6, bw - gap);
+      for (c = 0; c < NCAT; c++) {
+        var val = SER.Cat[f * NCAT + c]; if (val <= 0) continue;
+        var yTop = T + PH - Math.min(PH, (cum + val) / max * PH), yBot = T + PH - Math.min(PH, cum / max * PH);
+        cum += val; if (yBot - yTop < 0.2) continue;
+        paths[c] += "M" + x0.toFixed(1) + " " + yBot.toFixed(1) + "V" + yTop.toFixed(1) + "H" + x1.toFixed(1) + "V" + yBot.toFixed(1) + "Z";
+      }
+    }
+    for (c = 0; c < NCAT; c++) if (paths[c]) svg.appendChild(sv("path", { d: paths[c], fill: v(CAT_COLOR[c]) }));
+    // 총 프레임 시간 (범주 합보다 큰 몫 = 기록 안 된 틈)
+    var line = "";
+    for (b = 0; b < idx.length; b++) { var y = T + PH - Math.min(PH, frames[idx[b]] / max * PH); line += (b ? "L" : "M") + (L + b * bw + bw / 2).toFixed(1) + " " + y.toFixed(1); }
+    svg.appendChild(sv("path", { d: line, fill: "none", stroke: v("--text-primary"), "stroke-width": 1, "stroke-opacity": 0.35 }));
+    refLine(svg, L, PW, T + PH - R.TargetMs / max * PH, "목표 " + ms(R.TargetMs));
+    if (R.HitchMs < max) refLine(svg, L, PW, T + PH - R.HitchMs / max * PH, "끊김 " + ms(R.HitchMs));
+    var xt = sv("text", { x: L, y: H - 4, "font-size": 11, fill: v("--text-secondary") }); xt.textContent = "프레임 0"; svg.appendChild(xt);
+    var xe = sv("text", { x: L + PW, y: H - 4, "text-anchor": "end", "font-size": 11, fill: v("--text-secondary") }); xe.textContent = (n - 1) + ""; svg.appendChild(xe);
+    var cross = sv("line", { y1: T, y2: T + PH, stroke: v("--text-secondary"), "stroke-width": 1, visibility: "hidden" }); svg.appendChild(cross);
+    box.appendChild(svg);
+    var tip = el("div", "tip"); box.appendChild(tip);
+    var cur = -1;
+    function show(bi) {
+      bi = Math.max(0, Math.min(idx.length - 1, bi)); cur = bi;
+      var f = idx[bi], cx = L + bi * bw + bw / 2;
+      cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
+      tip.textContent = "";
+      tip.appendChild(el("div", "t", "프레임 #" + f + (f < WARM ? " (준비 구간)" : "")));
+      tipRow(tip, v("--text-primary"), ms(frames[f]), "프레임 전체");
+      for (var c = 0; c < NCAT; c++) { var val = SER.Cat[f * NCAT + c]; if (val >= 0.05) tipRow(tip, v(CAT_COLOR[c]), ms(val), CATS[c]); }
+      tip.appendChild(el("div", "sep"));
+      tipRow(tip, v("--s8"), (SER.GcKB[f] || 0).toFixed(1) + "KB", "GC 할당");
+      for (var k = 0; k < 3; k++) { var ni = SER.TopName[f * 3 + k]; if (ni >= 0) tipRow(tip, "transparent", ms(SER.TopMs[f * 3 + k]), SER.Names[ni]); }
+      var rect = svg.getBoundingClientRect(); var scale = rect.width / W;
+      tipAt(box, tip, cx * scale, T * scale);
+    }
+    svg.addEventListener("pointermove", function (e) { var rect = svg.getBoundingClientRect(); var x = (e.clientX - rect.left) / rect.width * W; show(Math.floor((x - L) / bw)); });
+    svg.addEventListener("pointerleave", function () { tip.style.display = "none"; cross.setAttribute("visibility", "hidden"); });
+    svg.addEventListener("keydown", function (e) { if (e.key === "ArrowRight") { show(cur + 1); e.preventDefault(); } else if (e.key === "ArrowLeft") { show(cur < 0 ? 0 : cur - 1); e.preventDefault(); } });
+    svg.addEventListener("focus", function () { show(cur < 0 ? 0 : cur); });
+    svg.addEventListener("blur", function () { tip.style.display = "none"; cross.setAttribute("visibility", "hidden"); });
+
+    // 표로 보기 (색 없이도 읽히게)
+    var tbtn = document.getElementById("catTableBtn"), tbox = document.getElementById("catTable");
+    var tb = el("table"); var hr = el("tr"); ["범주", "프레임당 평균", "비율"].forEach(function (h) { hr.appendChild(el("th", null, h)); }); tb.appendChild(hr);
+    (R.CategoryAvg || []).forEach(function (cat) { var tr = el("tr"); tr.appendChild(el("td", null, cat.Name)); tr.appendChild(el("td", "num", ms(cat.AvgMs))); tr.appendChild(el("td", "num", Math.round(cat.Share * 100) + "%")); tb.appendChild(tr); });
+    tbox.appendChild(tb);
+    tbtn.addEventListener("click", function () { tbox.hidden = !tbox.hidden; tbtn.textContent = tbox.hidden ? "표로 보기" : "표 숨기기"; });
+  })();
+
+  // ── GC 그래프 ──
+  (function () {
+    var box = document.getElementById("gcChart");
+    var arr = SER.GcKB; var n = arr.length; if (!n) return;
+    var W = 1100, H = 150, L = 46, T = 10, PW = W - L - 10, PH = H - T - 22;
+    var peak = 0; for (var i = WARM; i < n; i++) peak = Math.max(peak, arr[i]);
+    var capKB = Math.max(1, Math.min(peak, S.GcAvgBytes / 1024 * 6));
+    var max = niceMax(capKB);
+    var svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "프레임별 GC 할당" });
+    axes(svg, L, T, PW, PH, max, "KB", 3);
+    if (WARM > 0) svg.appendChild(sv("rect", { x: L, y: T, width: PW * WARM / n, height: PH, fill: v("--wash") }));
+    var idx = buckets(arr, PW), bw = PW / idx.length, d = "";
+    for (var b = 0; b < idx.length; b++) {
+      var val = arr[idx[b]]; if (val <= 0) continue;
+      var h = Math.min(PH, val / max * PH), x = L + b * bw;
+      d += "M" + x.toFixed(1) + " " + (T + PH).toFixed(1) + "V" + (T + PH - h).toFixed(1) + "H" + (x + Math.max(0.6, bw - (bw >= 4 ? 1 : 0))).toFixed(1) + "V" + (T + PH).toFixed(1) + "Z";
+    }
+    svg.appendChild(sv("path", { d: d, fill: v("--s8") }));
+    (SER.Collects || []).forEach(function (f) { var x = L + PW * f / n; svg.appendChild(sv("path", { d: "M" + (x - 4) + " " + (T - 2) + "L" + (x + 4) + " " + (T - 2) + "L" + x + " " + (T + 6) + "Z", fill: v("--text-primary") })); });
+    box.appendChild(svg);
+    var tip = el("div", "tip"); box.appendChild(tip);
+    svg.addEventListener("pointermove", function (e) {
+      var rect = svg.getBoundingClientRect(); var x = (e.clientX - rect.left) / rect.width * W; var bi = Math.max(0, Math.min(idx.length - 1, Math.floor((x - L) / bw)));
+      var f = idx[bi]; tip.textContent = ""; tip.appendChild(el("div", "t", "프레임 #" + f)); tipRow(tip, v("--s8"), arr[f].toFixed(2) + "KB", "GC 할당");
+      tipAt(box, tip, (L + bi * bw) * rect.width / W, 0);
+    });
+    svg.addEventListener("pointerleave", function () { tip.style.display = "none"; });
+    var cut = peak > capKB ? " 그래프 위는 " + max.toFixed(0) + "KB 에서 잘랐다 (가장 큰 프레임 " + peak.toFixed(0) + "KB)." : "";
+    document.getElementById("gcNote").textContent = "평균 " + bytes(S.GcAvgBytes) + "/프레임 · 위쪽 ▼ 표시는 GC 수거(" + S.GcCollects + "번)." + cut + " 규칙은 매 프레임 0.";
+  })();
+
+  // ── 메모리 작은 그래프들 ──
+  (function () {
+    var box = document.getElementById("multiples");
+    var items = [["관리 힙 (GC Used)", SER.HeapMB, "MB"], ["전체 사용 메모리", SER.TotalMB, "MB"], ["텍스처 메모리", SER.TextureMB, "MB"], ["메시 메모리", SER.MeshMB, "MB"], ["게임 오브젝트 수", SER.GameObjects, "개"], ["드로우콜", SER.DrawCalls, ""]];
+    items.forEach(function (it) {
+      var arr = it[1] || []; var c = el("div", "card");
+      c.appendChild(el("h4", null, it[0]));
+      var n = arr.length, has = false; for (var i = 0; i < n; i++) if (arr[i] > 0) { has = true; break; }
+      if (!has) { c.appendChild(el("div", "sub", "기록 없음")); box.appendChild(c); return; }
+      var first = arr[Math.min(WARM, n - 1)], last = arr[n - 1], mx = 0, mn = Infinity;
+      for (i = 0; i < n; i++) { mx = Math.max(mx, arr[i]); mn = Math.min(mn, arr[i]); }
+      c.appendChild(el("div", "sub", fmtTick(first) + it[2] + " → " + fmtTick(last) + it[2] + " · 최대 " + fmtTick(mx) + it[2]));
+      var W = 320, H = 110, L = 40, T = 8, PW = W - L - 6, PH = H - T - 14;
+      var lo = Math.max(0, mn - (mx - mn) * 0.1), hi = niceMax(mx * 1.02);
+      if (hi - lo < 1e-6) hi = lo + 1;
+      var svg = sv("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": it[0] });
+      for (var g = 0; g <= 2; g++) { var y = T + PH - PH * g / 2; svg.appendChild(sv("line", { x1: L, x2: L + PW, y1: y, y2: y, stroke: g === 0 ? v("--axis") : v("--grid") })); var t = sv("text", { x: L - 4, y: y + 4, "text-anchor": "end", "font-size": 10, fill: v("--text-secondary") }); t.textContent = fmtTick(lo + (hi - lo) * g / 2); svg.appendChild(t); }
+      if (WARM > 0) svg.appendChild(sv("rect", { x: L, y: T, width: PW * WARM / n, height: PH, fill: v("--wash") }));
+      var step = Math.max(1, Math.floor(n / PW)), d = "";
+      for (i = 0; i < n; i += step) { var x = L + PW * i / Math.max(1, n - 1), yy = T + PH - (arr[i] - lo) / (hi - lo) * PH; d += (i ? "L" : "M") + x.toFixed(1) + " " + yy.toFixed(1); }
+      svg.appendChild(sv("path", { d: d, fill: "none", stroke: v("--s1"), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+      var ex = L + PW, ey = T + PH - (last - lo) / (hi - lo) * PH;
+      svg.appendChild(sv("circle", { cx: ex, cy: ey, r: 4, fill: v("--s1"), stroke: v("--surface-1"), "stroke-width": 2 }));
+      c.appendChild(svg); box.appendChild(c);
+    });
+  })();
+
+  // ── 표 ──
+  function table(boxId, headers, rows, barCol, barMax) {
+    var box = document.getElementById(boxId);
+    if (!rows.length) { box.appendChild(el("div", "empty", "기록 없음")); return; }
+    var tb = el("table"); var hr = el("tr");
+    headers.forEach(function (h) { hr.appendChild(el("th", null, h)); }); tb.appendChild(hr);
+    rows.forEach(function (r) {
+      var tr = el("tr");
+      r.cells.forEach(function (cell, i) {
+        var td = el("td", typeof cell === "object" && cell && cell.num ? "num" : null);
+        if (cell && typeof cell === "object") { if (cell.code) td.appendChild(el("code", null, cell.text)); else td.textContent = cell.text; if (cell.sub) { td.appendChild(el("div", "note", cell.sub)); } }
+        else td.textContent = cell;
+        if (i === barCol && barMax > 0) { var b = el("div", "bar"); b.style.width = Math.max(2, Math.min(100, r.bar / barMax * 100)) + "%"; td.appendChild(b); }
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+    box.appendChild(tb);
+  }
+
+  var gcRows = (R.GcTop || []).map(function (g) {
+    var where = g.Parent && g.Parent !== g.Owner ? g.Owner + " › " + g.Parent : g.Owner;
+    var line = g.Script ? g.Script + ":" + g.Line + (g.Exact ? " (콜스택)" : " (의심)") : "";
+    return { bar: g.AvgBytes, cells: [{ text: bytes(g.AvgBytes), num: true }, { text: where, sub: (g.Why ? g.Why + " — " : "") + (g.Fix || "") }, { text: Math.round(g.FramesPct) + "%", num: true }, { text: g.CallsPerFrame.toFixed(1), num: true }, { text: line + (g.Code ? "  " + g.Code : ""), code: !!line }] };
+  });
+  table("gcTable", ["프레임당", "어디서 (스크립트 › 바로 위)", "프레임 비율", "호출/프레임", "줄"], gcRows, 0, gcRows.length ? gcRows[0].bar : 0);
+
+  var cpuRows = (R.CpuTop || []).map(function (m) {
+    return { bar: m.AvgMs, cells: [{ text: ms(m.AvgMs), num: true }, { text: m.Name, sub: m.Script ? m.Script + ":" + m.Line : "" }, m.Category, { text: ms(m.MaxMs), num: true }, { text: m.CallsPerFrame.toFixed(1), num: true }, { text: m.HitchCount ? m.HitchCount + "" : "", num: true }] };
+  });
+  table("cpuTable", ["평균/프레임", "마커", "범주", "최대", "호출/프레임", "끊김 주범"], cpuRows, 0, cpuRows.length ? cpuRows[0].bar : 0);
+
+  var endC = R.CensusEnd || {}; var assets = (endC.Assets || []).slice();
+  assets.sort(function (a, b) { return b.Bytes * b.Copies - a.Bytes * a.Copies; });
+  var aRows = assets.slice(0, 40).map(function (a) {
+    var detail = a.Width ? a.Width + "×" + a.Height + " " + a.Format + (a.Mips > 1 ? " · mip" : "") : a.Vertices ? "정점 " + a.Vertices.toLocaleString() : a.Length ? a.Length.toFixed(1) + "초 " + (a.LoadType || "") : "";
+    if (a.Readable) detail += " · R/W";
+    if (a.Copies > 1) detail += " · " + a.Copies + "벌";
+    return { bar: a.Bytes * a.Copies, cells: [{ text: bytes(a.Bytes * a.Copies), num: true }, { text: a.Name || "(이름 없음)", sub: detail }, a.Type] };
+  });
+  table("assetTable", ["메모리", "에셋", "종류"], aRows, 0, aRows.length ? aRows[0].bar : 0);
+
+  var gBox = document.getElementById("growthTable");
+  var gRows = (R.Growth || []).map(function (g) { return { bar: g.End - g.Start, cells: [g.Name, { text: g.Start + "", num: true }, { text: g.End + "", num: true }, { text: "+" + (g.End - g.Start), num: true }] }; });
+  if (gRows.length) table("growthTable", ["오브젝트 이름", "시작", "끝", "늘어남"], gRows, 3, gRows[0].bar);
+  else gBox.appendChild(el("div", "empty", "판 도중에 크게 늘어난 오브젝트는 없다"));
+  var totals = (endC.Totals || []).slice().sort(function (a, b) { return b.Bytes - a.Bytes; });
+  if (totals.length) {
+    var tb = el("table"); var hr = el("tr"); ["종류", "개수", "메모리"].forEach(function (h) { hr.appendChild(el("th", null, h)); }); tb.appendChild(hr);
+    totals.forEach(function (t) { var tr = el("tr"); tr.appendChild(el("td", null, t.Type)); tr.appendChild(el("td", "num", t.Count.toLocaleString())); tr.appendChild(el("td", "num", bytes(t.Bytes))); tb.appendChild(tr); });
+    gBox.appendChild(el("div", "note", "끝날 때 종류별 합계 · GameObject " + (endC.GameObjects || 0).toLocaleString() + "개 · 복제된 재질 " + (endC.MaterialInstances || 0) + "개"));
+    gBox.appendChild(tb);
+  }
+
+  document.getElementById("footer").textContent = "만든 곳: Unity Studio/성능 진단 (" + (R.Mode === "build" ? "개발 빌드 + 프로파일러 기록" : "에디터 Play 모드") + ") · 같은 내용의 JSON: " + (R.HtmlPath || "").replace(/\.html$/, ".json") + " · Unity " + (cap.Unity || "");
+})();
+</script>
+</body>
+</html>
