@@ -32,8 +32,11 @@ public sealed class PerfDoctorReport
     public List<PerfDoctorGcSite> GcTop = new List<PerfDoctorGcSite>();
     public List<PerfDoctorMarker> HitchCauses = new List<PerfDoctorMarker>();
     public List<PerfDoctorGrowth> Growth = new List<PerfDoctorGrowth>();
+    public List<PerfDoctorSegment> Segments = new List<PerfDoctorSegment>();
     public PerfCensus CensusStart = new PerfCensus();
     public PerfCensus CensusEnd = new PerfCensus();
+    public List<PerfCensus> CensusScenes = new List<PerfCensus>();
+    public List<PerfDoctorSpawn> SpawnTop = new List<PerfDoctorSpawn>();
     public PerfCaptureInfo Capture = new PerfCaptureInfo();
 }
 
@@ -103,6 +106,8 @@ public sealed class PerfDoctorSeries
     public string[] Names = new string[0];
     public int[] TopName = new int[0];
     public float[] TopMs = new float[0];
+    public int[] MarkFrames = new int[0];
+    public string[] MarkLabels = new string[0];
 }
 
 /*///////////////////////////////////////////
@@ -133,6 +138,7 @@ public sealed class PerfDoctorMarker
     public float CallsPerFrame;
     public float FramesPct;
     public int HitchCount;
+    public string Owner = "";
     public string Script = "";
     public int Line;
 }
@@ -205,4 +211,57 @@ public sealed class PerfDoctorLink
     public string Path;
     public int Line;
     public string Code;
+}
+
+/*///////////////////////////////////////////
+            PerfDoctorSegment
+기능 : 구간 하나 — 기록 중에 적은 이름("포션" · "보스전")부터 다음 이름 앞까지 (준비 · 조사 프레임은 뺀다)
+       StartFrame · EndFrame 은 Series 의 프레임 번호 (둘 다 포함) · 같은 이름을 여러 번 적으면 구간도 여러 개
+       Top* = 그 구간에서 프레임마다 가장 비싼 마커 셋을 모아 평균 낸 상위
+ *///////////////////////////////////////////
+
+[Serializable]
+public sealed class PerfDoctorSegment
+{
+    public string Label = "";
+    public int StartFrame;
+    public int EndFrame;
+    public int Frames;
+    public float Seconds;
+    public float AvgMs;
+    public float P50Ms;
+    public float P95Ms;
+    public float P99Ms;
+    public float MaxMs;
+    public float Fps;
+    public int SlowFrames;
+    public int Hitches;
+    public float GcAvgBytes;
+    public float GcMaxBytes;
+    public int GcCollects;
+    public float DrawCallsAvg;
+    public float[] CatAvgMs = new float[0];
+    public string[] TopNames = new string[0];
+    public float[] TopAvgMs = new float[0];
+}
+
+/*///////////////////////////////////////////
+            PerfDoctorSpawn
+기능 : 누가 Instantiate 를 불렀나 — Owner = 가장 가까운 게임 코드 마커 (WorldObjectAutoSpawner.Start() 등)
+       Calls · TotalMs 는 기록 전체(준비 · 씬 로딩 포함), MaxFrameMs 는 한 프레임에 몰린 가장 큰 몫
+       Script · Line · Code 는 진단이 그 메서드(와 같은 파일에서 부르는 메서드)에서 찾은 Instantiate 줄
+ *///////////////////////////////////////////
+
+[Serializable]
+public sealed class PerfDoctorSpawn
+{
+    public string Owner = "";
+    public long Calls;
+    public float TotalMs;
+    public float MaxFrameMs;
+    public int MaxFrameCalls;
+    public int Frames;
+    public string Script = "";
+    public int Line;
+    public string Code = "";
 }

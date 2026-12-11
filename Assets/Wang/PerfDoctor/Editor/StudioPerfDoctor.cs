@@ -15,6 +15,7 @@ using Debug = UnityEngine.Debug;
 
 public sealed class PerfDoctorResult
 {
+    public string ReportPath = "";
     public bool Pass;
     public string Summary = "";
     public string Output = "";
@@ -33,6 +34,7 @@ public sealed class PerfDoctorResult
 public static class StudioPerfDoctor
 {
     public const int DEFAULT_SECONDS = 20;
+    public const int MAX_SECONDS = 123;
     public const string REPORT_PREFIX = "perf-doctor-";
     private const string PROFILE_DIR = "doctor";
     private const float WARMUP_SECONDS = 2.0f;
@@ -45,9 +47,64 @@ public static class StudioPerfDoctor
 
     // ───────────── 빌드로 정확하게 ─────────────
 
+    // 입력 녹화 · 재생 — 녹화는 Logs/PerfDoctor/replay/replay-<stamp>.inputtrace (+ .json), 재생은 가장 새 녹화
+    public enum ePlay
+    {
+        Human,
+        HumanRecord,
+        Replay,
+    }
+
+    public const int REPLAY_SEED = 20261211;
+    public const string REPLAY_PREFIX = "replay-";
+
+    public static string ReplayDir => Path.Combine(PerfDoctorEnv.ReportDir, "replay");
+
+    public static string LatestReplay()
+    {
+        if (Directory.Exists(ReplayDir) == false)
+            return "";
+
+        string[] arrFile = Directory.GetFiles(ReplayDir, REPLAY_PREFIX + "*" + StudioPerfReplay.TRACE_EXT);
+        Array.Sort(arrFile, StringComparer.Ordinal);
+        for (int i = arrFile.Length - 1; i >= 0; --i)
+        {
+            if (File.Exists(arrFile[i] + StudioPerfReplay.INFO_SUFFIX) == true)
+                return arrFile[i];
+        }
+
+        return "";
+    }
+
     public static PerfDoctorResult RunBuild(int _iSeconds, bool _bCallstacks)
     {
+        return RunBuild(_iSeconds, _bCallstacks, ePlay.Human);
+    }
+
+    public static PerfDoctorResult RunBuild(int _iSeconds, bool _bCallstacks, ePlay _ePlay)
+    {
         int iSeconds = Mathf.Clamp(_iSeconds, 8, 600);
+        string strPlayArgs = "";
+        string strPlayNote = PerfDoctorEnv.HasBot == true ? "봇" : "직접";
+        if (_ePlay == ePlay.Replay)
+        {
+            string strReplay = LatestReplay();
+            PerfReplayInfo refInfo = strReplay.Length > 0 ? StudioPerfReplay.ReadInfo(strReplay) : null;
+            if (refInfo == null)
+                return Fail(ReportPath(PerfDoctorEnv.Stamp()), "재생할 녹화가 없다 — 먼저 '직접 플레이 + 녹화' 로 한 번 플레이한다");
+
+            // 재생이 끝나면 게임이 스스로 닫힌다 — 측정 초는 넉넉한 안전선
+            iSeconds = Mathf.Clamp(Mathf.CeilToInt(refInfo.Seconds) + 60, 8, 1200);
+            strPlayArgs = $" {StudioPerfReplay.ARG_REPLAY} \"{strReplay}\" {StudioPerfReplay.ARG_SEED} {(refInfo.Seed != 0 ? refInfo.Seed : REPLAY_SEED)}";
+            strPlayNote = $"녹화 재생({Path.GetFileNameWithoutExtension(strReplay)} · {refInfo.Seconds:F0}초)";
+        }
+        else if (_ePlay == ePlay.HumanRecord)
+        {
+            string strRecord = Path.Combine(ReplayDir, $"{REPLAY_PREFIX}{PerfDoctorEnv.Stamp()}{StudioPerfReplay.TRACE_EXT}");
+            strPlayArgs = $" {StudioPerfReplay.ARG_RECORD} \"{strRecord}\" {StudioPerfReplay.ARG_SEED} {REPLAY_SEED}";
+            strPlayNote = "직접 + 녹화";
+        }
+
         string strStamp = PerfDoctorEnv.Stamp();
         string strOut = ReportPath(strStamp);
 
@@ -63,15 +120,23 @@ public static class StudioPerfDoctor
             Directory.Delete(strProfileDir, true);
 
         Directory.CreateDirectory(strProfileDir);
-        string strError = RunPlayer(strExe, strProfileDir, iSeconds, _bCallstacks);
+        string strError = RunPlayer(strExe, strProfileDir, iSeconds, _bCallstacks, strPlayArgs);
         if (strError.Length > 0)
             return Fail(strOut, strError);
 
         // 3. 기록 읽기 → 분석 → 진단 → 보고서
-        PerfDoctorReport refReport = NewReport("build", $"{PerfDoctorEnv.Relative(PerfDoctorEnv.BuildDir)} · {iSeconds}초 {(PerfDoctorEnv.HasBot == true ? "봇" : "직접")} 플레이");
+        PerfDoctorReport refReport = NewReport("build", $"{PerfDoctorEnv.Relative(PerfDoctorEnv.BuildDir)} · {strPlayNote} 플레이");
         refReport.Capture = ReadJson<PerfCaptureInfo>(Path.Combine(strProfileDir, StudioPerfCapture.INFO_FILE)) ?? new PerfCaptureInfo();
         refReport.CensusStart = ReadJson<PerfCensus>(Path.Combine(strProfileDir, StudioPerfCapture.CENSUS_START)) ?? new PerfCensus();
         refReport.CensusEnd = ReadJson<PerfCensus>(Path.Combine(strProfileDir, StudioPerfCapture.CENSUS_END)) ?? new PerfCensus();
+        string[] arrScene = Directory.GetFiles(strProfileDir, StudioPerfCapture.CENSUS_SCENE_PREFIX + "*.json");
+        Array.Sort(arrScene, StringComparer.Ordinal);
+        for (int i = 0; i < arrScene.Length; ++i)
+        {
+            PerfCensus refScene = ReadJson<PerfCensus>(arrScene[i]);
+            if (refScene != null)
+                refReport.CensusScenes.Add(refScene);
+        }
         if (refReport.Capture.Callstacks == true)
             refReport.Notes = "GC 할당 콜스택을 기록했다 — 할당이 많은 곳은 실제보다 조금 느리게 잡힌다";
 
@@ -105,12 +170,14 @@ public static class StudioPerfDoctor
         return Finish(refReport, refAnalyzer, strStamp);
     }
 
-    private static string RunPlayer(string _strExe, string _strProfileDir, int _iSeconds, bool _bCallstacks)
+    private static string RunPlayer(string _strExe, string _strProfileDir, int _iSeconds, bool _bCallstacks, string _strPlayArgs)
     {
         string strArgs = $"{PerfDoctorEnv.PlayerArgs(_iSeconds, _strProfileDir)} {StudioPerfCapture.ARG_DIR} \"{_strProfileDir}\" {StudioPerfCapture.ARG_WARMUP} {WARMUP_SECONDS.ToString(System.Globalization.CultureInfo.InvariantCulture)}"
             + $" -screen-fullscreen 0 -screen-width {PlayerSettings.defaultScreenWidth} -screen-height {PlayerSettings.defaultScreenHeight} -logFile \"{Path.Combine(_strProfileDir, "player.log")}\"";
         if (_bCallstacks == true)
             strArgs += " " + StudioPerfCapture.ARG_CALLSTACKS;
+
+        strArgs += _strPlayArgs;
 
         Progress(PerfDoctorEnv.HasBot == true ? $"게임을 {_iSeconds}초 동안 돌려 기록 중…" : $"게임 창에서 {_iSeconds}초 동안 직접 플레이한다 — 끝나면 저절로 닫힌다", 0.4f);
         string strInfo = Path.Combine(_strProfileDir, StudioPerfCapture.INFO_FILE);
@@ -184,6 +251,9 @@ public static class StudioPerfDoctor
         PerfDoctorSummary refSum = _refReport.Stats;
         string strFirst = _refReport.Findings.Count > 0 ? _refReport.Findings[0].Title : "";
         string strSummary = $"문제 {refSum.Critical} · 주의 {refSum.Warning} · 참고 {refSum.Info} — p95 {StudioPerfRules.Ms(refSum.FrameP95Ms)} · GC {StudioPerfRules.Bytes(refSum.GcAvgBytes)}/프레임 · 끊김 {refSum.Hitches}번 · 1순위: {strFirst}";
+        if (_refReport.Segments.Count > 0)
+            strSummary += $" · 구간 {_refReport.Segments.Count}개 (가장 느린 곳: {SlowestSegment(_refReport)})";
+
         _refReport.Pass = refSum.Critical == 0;
         _refReport.Summary = strSummary;
 
@@ -194,12 +264,42 @@ public static class StudioPerfDoctor
         string strJson = JsonUtility.ToJson(_refReport);
         PerfDoctorEnv.Write(strOut, strJson);
         WriteHtml(strHtml, strJson);
-        Debug.Log($"[성능 진단] {strSummary}\n  → {PerfDoctorEnv.Relative(strOut)}\n  → {_refReport.HtmlPath}");
+        Debug.Log($"[성능 진단] {strSummary}\n  → {PerfDoctorEnv.Relative(strOut)}\n  → {_refReport.HtmlPath}{SegmentLines(_refReport)}");
 
-        if (Application.isBatchMode == false)
+        if (Application.isBatchMode == false && PerfDoctorEnv.Quiet == false)
             PerfDoctorEnv.ShowResult(strOut);
 
-        return new PerfDoctorResult { Pass = refSum.Critical == 0, Summary = strSummary, Output = PerfDoctorEnv.Relative(strOut) };
+        return new PerfDoctorResult { Pass = refSum.Critical == 0, Summary = strSummary, Output = PerfDoctorEnv.Relative(strOut), ReportPath = strOut };
+    }
+
+    // p95 가 가장 높은 구간 — 요약 한 줄에 넣는다
+    private static string SlowestSegment(PerfDoctorReport _refReport)
+    {
+        PerfDoctorSegment refWorst = null;
+        for (int i = 0; i < _refReport.Segments.Count; ++i)
+        {
+            if (refWorst == null || _refReport.Segments[i].P95Ms > refWorst.P95Ms)
+                refWorst = _refReport.Segments[i];
+        }
+
+        return refWorst == null ? "" : $"'{refWorst.Label}' p95 {StudioPerfRules.Ms(refWorst.P95Ms)}";
+    }
+
+    // Console · Editor.log 에도 구간 표를 남긴다 — 보고서를 안 열어도 구간별 숫자가 보인다
+    private static string SegmentLines(PerfDoctorReport _refReport)
+    {
+        if (_refReport.Segments.Count == 0)
+            return "";
+
+        System.Text.StringBuilder refText = new System.Text.StringBuilder();
+        for (int i = 0; i < _refReport.Segments.Count; ++i)
+        {
+            PerfDoctorSegment refSeg = _refReport.Segments[i];
+            string strTop = refSeg.TopNames.Length > 0 ? $" · 1순위 {refSeg.TopNames[0]} {StudioPerfRules.Ms(refSeg.TopAvgMs[0])}" : "";
+            refText.Append($"\n  구간 '{refSeg.Label}' {refSeg.Seconds:F1}초 — p50 {StudioPerfRules.Ms(refSeg.P50Ms)} · p95 {StudioPerfRules.Ms(refSeg.P95Ms)} · 최대 {StudioPerfRules.Ms(refSeg.MaxMs)} · 끊김 {refSeg.Hitches}번 · GC {StudioPerfRules.Bytes(refSeg.GcAvgBytes)}/프레임{strTop}");
+        }
+
+        return refText.ToString();
     }
 
     // HTML 틀(PerfDoctorReport.html)에 JSON 을 끼워 한 파일로 — 인터넷 없이 열린다
@@ -288,10 +388,10 @@ public static class StudioPerfDoctor
         refReport.Summary = _strSummary;
         PerfDoctorEnv.Write(_strOut, JsonUtility.ToJson(refReport));
         Debug.LogError($"[성능 진단] {_strSummary}");
-        if (Application.isBatchMode == false)
+        if (Application.isBatchMode == false && PerfDoctorEnv.Quiet == false)
             PerfDoctorEnv.ShowResult(_strOut);
 
-        return new PerfDoctorResult { Pass = false, Summary = _strSummary, Output = PerfDoctorEnv.Relative(_strOut) };
+        return new PerfDoctorResult { Pass = false, Summary = _strSummary, Output = PerfDoctorEnv.Relative(_strOut), ReportPath = _strOut };
     }
 
     private static void Progress(string _strText, float _fValue)

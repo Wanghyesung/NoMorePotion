@@ -8,6 +8,8 @@ using UnityEngine;
 기능 : 프로파일러 프레임(HierarchyFrameDataView)을 한 장씩 받아
        ① 범주별 자기 시간(스크립트 · 렌더링 · 물리 …) ② 마커별 비용 ③ GC.Alloc 이 어느 코드 밑에서 났는지
        ④ 메모리 · 드로우콜 카운터 ⑤ 프레임마다 가장 비싼 마커 셋 을 모은다
+       ⑥ 기록 중에 적은 구간 이름(StudioPerf.Mark:<이름>)으로 나눈 구간별 프레임 · GC (PerfDoctorReport.Segments)
+       ⑦ 누가 Instantiate 를 불렀나 (주인 마커별 횟수 · 시간 — SpawnTop) · 끊긴 프레임의 1순위 마커를 부른 게임 코드 (HitchCauses.Owner)
        준비 구간(첫 메모리 조사 전)과 조사 프레임(StudioPerf.Census)은 그래프엔 남기고 통계에서 뺀다
        측정 · 개발 도구(프로파일러 · 개발용 연결 표시 — 스튜디오는 Unity CLI)의 시간과 할당은 따로 세고 프레임 · GC 숫자에서 뺀다 — 출시 빌드엔 없다
        마커 이름은 "Assembly-CSharp.dll!::DinoGame.Update() [Invoke]" → "DinoGame.Update()" 로 줄여 보인다
@@ -28,8 +30,12 @@ public sealed class StudioPerfAnalyzer
     public const int CAT_WAIT = 8;
     public const int CAT_COUNT = 9;
     public const int TOP_PER_FRAME = 3;
+    private const int SEGMENT_TOP = 5;
 
     private const string GC_ALLOC = "GC.Alloc";
+    private const string INSTANTIATE = "Instantiate";
+    private const string INSTANTIATE_COPY = "Instantiate.Copy";
+    private const int SPAWN_TOP = 10;
     private const string GC_COLLECT = "GC.Collect";
     private const char KEY_SEPARATOR = '\u001f';
     private const int MAX_RESOLVE_PER_SITE = 3;
@@ -87,6 +93,22 @@ public sealed class StudioPerfAnalyzer
         public long Calls;
         public int HitchCount;
         public double HitchMs;
+        public readonly Dictionary<string, int> HitchOwners = new Dictionary<string, int>();
+    }
+
+    private sealed class SpawnAgg
+    {
+        public long Calls;
+        public double TotalMs;
+        public float MaxFrameMs;
+        public int MaxFrameCalls;
+        public int Frames;
+    }
+
+    private struct tFrameSpawn
+    {
+        public int Calls;
+        public float Ms;
     }
 
     private sealed class GcAgg
@@ -111,6 +133,7 @@ public sealed class StudioPerfAnalyzer
         public float Self;
         public int Calls;
         public int Category;
+        public string Owner;
     }
 
     private struct tFrameGc
@@ -135,6 +158,9 @@ public sealed class StudioPerfAnalyzer
     private readonly List<int> m_listTopName = new List<int>(2048 * TOP_PER_FRAME);
     private readonly List<float> m_listTopMs = new List<float>(2048 * TOP_PER_FRAME);
     private readonly List<string> m_listTopGcKey = new List<string>(2048);
+    private readonly List<string> m_listTopOwner = new List<string>(2048);
+    private readonly Dictionary<string, SpawnAgg> m_hashSpawn = new Dictionary<string, SpawnAgg>();
+    private readonly Dictionary<string, tFrameSpawn> m_hashFrameSpawn = new Dictionary<string, tFrameSpawn>();
     private readonly List<string> m_listNames = new List<string>();
     private readonly Dictionary<string, int> m_hashNameIndex = new Dictionary<string, int>();
     private readonly List<int> m_listAnalyzed = new List<int>(2048);
@@ -174,6 +200,13 @@ public sealed class StudioPerfAnalyzer
     private int m_iWarmupFrames = 0;
     private int m_iCensusSeen = 0;
     private readonly HashSet<int> m_hashForceExclude = new HashSet<int>();
+
+    // 구간 표시 (StudioPerfMarks) — 이름을 적은 프레임 번호와 이름
+    private const string MARK_OWNER = "StudioPerfMarks.";
+    private const string BEFORE_MARK_LABEL = "(구간 표시 전)";
+    private readonly List<int> m_listMarkFrame = new List<int>();
+    private readonly List<string> m_listMarkLabel = new List<string>();
+    private string m_strFrameMark = null;
 
     public int FrameCount => m_listFrameMs.Count;
     public int AnalyzedCount => m_listAnalyzed.Count;
@@ -222,8 +255,17 @@ public sealed class StudioPerfAnalyzer
         m_fFrameCollectMs = 0.0f;
         m_fFrameToolMs = 0.0f;
         m_fFrameToolGc = 0.0f;
+        m_strFrameMark = null;
+        m_hashFrameSpawn.Clear();
 
         Walk(_refView, _refView.GetRootItemID(), 0, null, false, "");
+        if (m_strFrameMark != null)
+        {
+            m_listMarkFrame.Add(iFrame);
+            m_listMarkLabel.Add(m_strFrameMark);
+        }
+
+        MergeSpawns();
 
         float fFrameMs = Mathf.Max(0.01f, _refView.frameTimeMs - m_fFrameToolMs);
         m_listFrameMs.Add(fFrameMs);
@@ -305,6 +347,12 @@ public sealed class StudioPerfAnalyzer
                 continue;
             }
 
+            if (strRaw.StartsWith(StudioPerfMarks.MARKER_PREFIX, StringComparison.Ordinal) == true)
+            {
+                m_strFrameMark = strRaw.Substring(StudioPerfMarks.MARKER_PREFIX.Length);
+                continue;
+            }
+
             NameInfo refInfo = Info(strRaw);
             if (refInfo.Tool == true)
             {
@@ -313,6 +361,14 @@ public sealed class StudioPerfAnalyzer
                 m_fFrameToolGc += _refView.GetItemColumnDataAsFloat(iChild, HierarchyFrameDataView.columnGcMemory);
                 if (m_bFrameCensus == false && HasCensus(_refView, iChild, _iDepth + 1) == true)
                     m_bFrameCensus = true;
+
+                // 구간 표시 마커는 StudioPerfMarks.Update() 밑에 찍힌다 — 도구라 통째로 건너뛰니 여기서 찾는다
+                if (refInfo.Pretty.StartsWith(MARK_OWNER, StringComparison.Ordinal) == true)
+                {
+                    string strMark = FindMark(_refView, iChild, _iDepth + 1);
+                    if (strMark != null)
+                        m_strFrameMark = strMark;
+                }
 
                 continue;
             }
@@ -332,7 +388,21 @@ public sealed class StudioPerfAnalyzer
             tMarker.Self += fSelf;
             tMarker.Calls += iCalls;
             tMarker.Category = iCat;
+            if (tMarker.Owner == null)
+                tMarker.Owner = _strOwner ?? "";
+
             m_hashFrameMarker[strName] = tMarker;
+
+            // Instantiate 묶음의 맨 위 (부모가 Instantiate* 가 아닌 것) — 주인 코드별로 센다
+            if (strName.StartsWith(INSTANTIATE, StringComparison.Ordinal) == true && _strParent.StartsWith(INSTANTIATE, StringComparison.Ordinal) == false && string.IsNullOrEmpty(_strOwner) == false)
+            {
+                m_hashFrameSpawn.TryGetValue(_strOwner, out tFrameSpawn tSpawn);
+                tSpawn.Ms += _refView.GetItemColumnDataAsFloat(iChild, HierarchyFrameDataView.columnTotalTime);
+                if (strName == INSTANTIATE || strName == INSTANTIATE_COPY)
+                    tSpawn.Calls += iCalls;
+
+                m_hashFrameSpawn[_strOwner] = tSpawn;
+            }
 
             if (_refView.HasItemChildren(iChild) == false)
                 continue;
@@ -452,6 +522,27 @@ public sealed class StudioPerfAnalyzer
         return false;
     }
 
+    private string FindMark(HierarchyFrameDataView _refView, int _iId, int _iDepth)
+    {
+        List<int> listChild = ChildList(_iDepth);
+        _refView.GetItemChildren(_iId, listChild);
+        for (int i = 0; i < listChild.Count; ++i)
+        {
+            string strName = _refView.GetItemName(listChild[i]);
+            if (strName.StartsWith(StudioPerfMarks.MARKER_PREFIX, StringComparison.Ordinal) == true)
+                return strName.Substring(StudioPerfMarks.MARKER_PREFIX.Length);
+        }
+
+        for (int i = 0; i < listChild.Count; ++i)
+        {
+            string strMark = FindMark(_refView, listChild[i], _iDepth + 1);
+            if (strMark != null)
+                return strMark;
+        }
+
+        return null;
+    }
+
     private List<int> ChildList(int _iDepth)
     {
         while (m_listChildPool.Count <= _iDepth)
@@ -554,7 +645,17 @@ public sealed class StudioPerfAnalyzer
         if (m_hashCategoryMap.TryGetValue(uIndex, out int iCat) == true)
             return iCat;
 
-        iCat = MapCategory(_refView.GetCategoryInfo(uIndex).name);
+        // 기록에 정보가 없는 카테고리 번호가 섞이면 GetCategoryInfo 가 IndexOutOfRangeException 을 던진다 — 기타로 센다
+        string strCategory = "";
+        try
+        {
+            strCategory = _refView.GetCategoryInfo(uIndex).name;
+        }
+        catch (IndexOutOfRangeException)
+        {
+        }
+
+        iCat = MapCategory(strCategory);
         m_hashCategoryMap.Add(uIndex, iCat);
         return iCat;
     }
@@ -650,6 +751,7 @@ public sealed class StudioPerfAnalyzer
         m_listTopName.Add(NameIndex(str1));
         m_listTopName.Add(NameIndex(str2));
         m_listTopName.Add(NameIndex(str3));
+        m_listTopOwner.Add(str1 != null && m_hashFrameMarker.TryGetValue(str1, out tFrameMarker tTop) == true ? tTop.Owner ?? "" : "");
         m_listTopMs.Add(f1);
         m_listTopMs.Add(f2);
         m_listTopMs.Add(f3);
@@ -741,6 +843,8 @@ public sealed class StudioPerfAnalyzer
 
         FillFrameStats(_refReport, refSum, iN);
         FillSeries(_refReport.Series);
+        FillSegments(_refReport);
+        FillSpawns(_refReport);
         FillCategories(_refReport, iN);
         FillMarkers(_refReport, iN);
         FillGc(_refReport, iN);
@@ -770,6 +874,12 @@ public sealed class StudioPerfAnalyzer
                 {
                     ++refAgg.HitchCount;
                     refAgg.HitchMs += m_listTopMs[iFrame * TOP_PER_FRAME];
+                    string strOwner = m_listTopOwner[iFrame];
+                    if (strOwner.Length > 0)
+                    {
+                        refAgg.HitchOwners.TryGetValue(strOwner, out int iSeen);
+                        refAgg.HitchOwners[strOwner] = iSeen + 1;
+                    }
                 }
             }
 
@@ -835,6 +945,175 @@ public sealed class StudioPerfAnalyzer
         _refSeries.TopMs = Round(m_listTopMs, 100.0f);
     }
 
+    private void MergeSpawns()
+    {
+        foreach (KeyValuePair<string, tFrameSpawn> tPair in m_hashFrameSpawn)
+        {
+            if (m_hashSpawn.TryGetValue(tPair.Key, out SpawnAgg refAgg) == false)
+            {
+                refAgg = new SpawnAgg();
+                m_hashSpawn.Add(tPair.Key, refAgg);
+            }
+
+            refAgg.Calls += tPair.Value.Calls;
+            refAgg.TotalMs += tPair.Value.Ms;
+            ++refAgg.Frames;
+            if (tPair.Value.Ms > refAgg.MaxFrameMs)
+            {
+                refAgg.MaxFrameMs = tPair.Value.Ms;
+                refAgg.MaxFrameCalls = tPair.Value.Calls;
+            }
+        }
+    }
+
+    private static string TopOwner(Dictionary<string, int> _hashOwner)
+    {
+        string strBest = "";
+        int iBest = 0;
+        foreach (KeyValuePair<string, int> tPair in _hashOwner)
+        {
+            if (tPair.Value > iBest)
+            {
+                iBest = tPair.Value;
+                strBest = tPair.Key;
+            }
+        }
+
+        return strBest;
+    }
+
+    private void FillSpawns(PerfDoctorReport _refReport)
+    {
+        _refReport.SpawnTop.Clear();
+        foreach (KeyValuePair<string, SpawnAgg> tPair in m_hashSpawn)
+        {
+            SpawnAgg refAgg = tPair.Value;
+            _refReport.SpawnTop.Add(new PerfDoctorSpawn
+            {
+                Owner = tPair.Key,
+                Calls = refAgg.Calls,
+                TotalMs = (float)refAgg.TotalMs,
+                MaxFrameMs = refAgg.MaxFrameMs,
+                MaxFrameCalls = refAgg.MaxFrameCalls,
+                Frames = refAgg.Frames,
+            });
+        }
+
+        _refReport.SpawnTop.Sort((_refA, _refB) => _refB.TotalMs.CompareTo(_refA.TotalMs));
+        if (_refReport.SpawnTop.Count > SPAWN_TOP)
+            _refReport.SpawnTop.RemoveRange(SPAWN_TOP, _refReport.SpawnTop.Count - SPAWN_TOP);
+    }
+
+    // 구간: 적은 이름부터 다음 이름 앞까지 — 첫 이름 앞에 분석 프레임이 있으면 '(구간 표시 전)' 으로 따로
+    private void FillSegments(PerfDoctorReport _refReport)
+    {
+        _refReport.Series.MarkFrames = m_listMarkFrame.ToArray();
+        _refReport.Series.MarkLabels = m_listMarkLabel.ToArray();
+        _refReport.Segments.Clear();
+        if (m_listMarkFrame.Count == 0)
+            return;
+
+        int iEnd = m_listFrameMs.Count - 1;
+        if (m_listMarkFrame[0] > 0)
+            AddSegment(_refReport, BEFORE_MARK_LABEL, 0, m_listMarkFrame[0] - 1);
+
+        for (int i = 0; i < m_listMarkFrame.Count; ++i)
+        {
+            int iLast = i + 1 < m_listMarkFrame.Count ? m_listMarkFrame[i + 1] - 1 : iEnd;
+            AddSegment(_refReport, m_listMarkLabel[i], m_listMarkFrame[i], iLast);
+        }
+    }
+
+    private void AddSegment(PerfDoctorReport _refReport, string _strLabel, int _iFirst, int _iLast)
+    {
+        List<float> listMs = new List<float>();
+        double dMs = 0.0;
+        double dGc = 0.0;
+        float fGcMax = 0.0f;
+        double dDraw = 0.0;
+        double[] arrCat = new double[CAT_COUNT];
+        Dictionary<int, double> hashTop = new Dictionary<int, double>();
+        PerfDoctorSegment refSeg = new PerfDoctorSegment { Label = _strLabel, StartFrame = _iFirst, EndFrame = _iLast };
+        for (int a = 0; a < m_listAnalyzed.Count; ++a)
+        {
+            int iFrame = m_listAnalyzed[a];
+            if (iFrame < _iFirst)
+                continue;
+
+            if (iFrame > _iLast)
+                break;
+
+            float fMs = m_listFrameMs[iFrame];
+            listMs.Add(fMs);
+            dMs += fMs;
+            if (fMs > m_fTargetMs * SLOW_TOLERANCE)
+                ++refSeg.SlowFrames;
+
+            if (fMs > _refReport.HitchMs)
+                ++refSeg.Hitches;
+
+            float fGc = m_listGcKB[iFrame] * BYTES_PER_KB;
+            dGc += fGc;
+            if (fGc > fGcMax)
+                fGcMax = fGc;
+
+            dDraw += m_arrCounterSeries[CTR_DRAW][iFrame];
+            for (int c = 0; c < CAT_COUNT; ++c)
+                arrCat[c] += m_listCat[iFrame * CAT_COUNT + c];
+
+            for (int k = 0; k < TOP_PER_FRAME; ++k)
+            {
+                int iName = m_listTopName[iFrame * TOP_PER_FRAME + k];
+                if (iName < 0)
+                    continue;
+
+                hashTop.TryGetValue(iName, out double dTop);
+                hashTop[iName] = dTop + m_listTopMs[iFrame * TOP_PER_FRAME + k];
+            }
+        }
+
+        for (int i = 0; i < m_listCollect.Count; ++i)
+        {
+            if (m_listCollect[i] >= _iFirst && m_listCollect[i] <= _iLast)
+                ++refSeg.GcCollects;
+        }
+
+        int iN = listMs.Count;
+        if (iN == 0)
+            return;
+
+        float[] arrSorted = listMs.ToArray();
+        Array.Sort(arrSorted);
+        float fInv = 1.0f / iN;
+        refSeg.Frames = iN;
+        refSeg.Seconds = (float)(dMs / 1000.0);
+        refSeg.AvgMs = (float)(dMs * fInv);
+        refSeg.P50Ms = Percentile(arrSorted, 0.50f);
+        refSeg.P95Ms = Percentile(arrSorted, 0.95f);
+        refSeg.P99Ms = Percentile(arrSorted, 0.99f);
+        refSeg.MaxMs = arrSorted[iN - 1];
+        refSeg.Fps = refSeg.P50Ms > 0.0f ? 1000.0f / refSeg.P50Ms : 0.0f;
+        refSeg.GcAvgBytes = (float)(dGc * fInv);
+        refSeg.GcMaxBytes = fGcMax;
+        refSeg.DrawCallsAvg = (float)(dDraw * fInv);
+        refSeg.CatAvgMs = new float[CAT_COUNT];
+        for (int c = 0; c < CAT_COUNT; ++c)
+            refSeg.CatAvgMs[c] = Mathf.Round((float)(arrCat[c] * fInv) * 100.0f) / 100.0f;
+
+        List<KeyValuePair<int, double>> listTop = new List<KeyValuePair<int, double>>(hashTop);
+        listTop.Sort((tA, tB) => tB.Value.CompareTo(tA.Value));
+        int iTop = Mathf.Min(SEGMENT_TOP, listTop.Count);
+        refSeg.TopNames = new string[iTop];
+        refSeg.TopAvgMs = new float[iTop];
+        for (int i = 0; i < iTop; ++i)
+        {
+            refSeg.TopNames[i] = m_listNames[listTop[i].Key];
+            refSeg.TopAvgMs[i] = Mathf.Round((float)(listTop[i].Value * fInv) * 100.0f) / 100.0f;
+        }
+
+        _refReport.Segments.Add(refSeg);
+    }
+
     // JSON 이 커지지 않게 소수 둘째 자리까지만
     private static float[] Round(List<float> _listValue, float _fScale)
     {
@@ -884,7 +1163,7 @@ public sealed class StudioPerfAnalyzer
                 listAll.Add(refMarker);
 
             if (refAgg.HitchCount > 0)
-                listHitch.Add(new PerfDoctorMarker { Name = refMarker.Name, Category = refMarker.Category, AvgMs = (float)(refAgg.HitchMs / refAgg.HitchCount), MaxMs = refAgg.MaxMs, HitchCount = refAgg.HitchCount });
+                listHitch.Add(new PerfDoctorMarker { Name = refMarker.Name, Category = refMarker.Category, AvgMs = (float)(refAgg.HitchMs / refAgg.HitchCount), MaxMs = refAgg.MaxMs, HitchCount = refAgg.HitchCount, Owner = TopOwner(refAgg.HitchOwners) });
         }
 
         listAll.Sort((_refA, _refB) => _refB.AvgMs.CompareTo(_refA.AvgMs));

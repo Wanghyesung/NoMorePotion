@@ -2,6 +2,7 @@
 using System.IO;
 using UnityEngine;
 using UnityEngine.Profiling;
+using UnityEngine.SceneManagement;
 
 /*///////////////////////////////////////////
             PerfCaptureInfo
@@ -35,6 +36,9 @@ public sealed class PerfCaptureInfo
        풀 채우기 · 첫 JIT 가 끝나기 전에 조사해 "늘어난 오브젝트" · "끊김" 으로 잘못 잡힌다 (GS-001 실측)
        봇 플레이 · 종료는 StudioPerfProbe(-studioAudit) 몫 — 여기선 종료 직전(Application.quitting)에 마무리만 한다
        봇이 없는 프로젝트는 -doctorSeconds N 을 준다: 사람이 플레이하고, 준비 뒤 N 초가 지나면 여기서 끝낸다
+       기록하는 동안 StudioPerfMarks 를 켠다 — 게임 창에서 Enter 로 구간 이름을 적는다
+       준비 뒤에 씬을 불러오면 '씬 <이름>' 구간을 찍고, 자리 잡은 뒤(SCENE_SETTLE) census-scene-NN.json 을 남긴다
+       → 에디터가 '씬 로딩으로 올라온 것' 과 '판 도중 늘어난 것' 을 따로 본다
  *///////////////////////////////////////////
 
 [DefaultExecutionOrder(-31000)]
@@ -49,11 +53,15 @@ public sealed class StudioPerfCapture : MonoBehaviour
     public const string CENSUS_START = "census-start.json";
     public const string CENSUS_END = "census-end.json";
     public const string INFO_FILE = "capture.json";
+    public const string CENSUS_SCENE_PREFIX = "census-scene-";
     private const int CHUNK_FRAMES = 240;
     private const int MAX_CHUNKS = 300;
     private const long PROFILER_BUFFER_BYTES = 256L * 1024 * 1024;
     private const float WARMUP_STEP_MAX = 0.1f;
     private const int WARMUP_MIN_FRAMES = 60;
+    private const float SCENE_SETTLE_SECONDS = 2.0f;
+    private const int SCENE_SETTLE_MIN_FRAMES = 30;
+    private const int MAX_SCENE_CENSUS = 20;
 
     private string m_strDir = string.Empty;
     private string[] m_arrChunkPath = null;
@@ -68,6 +76,10 @@ public sealed class StudioPerfCapture : MonoBehaviour
     private bool m_bStartCensusDone = false;
     private bool m_bClosed = false;
     private readonly PerfCaptureInfo m_refInfo = new PerfCaptureInfo();
+    private string m_strPendingScene = null;
+    private float m_fSceneSettle = 0.0f;
+    private int m_iSceneFrames = 0;
+    private int m_iSceneCensus = 0;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
     private static void Boot()
@@ -113,6 +125,22 @@ public sealed class StudioPerfCapture : MonoBehaviour
         Profiler.enableBinaryLog = true;
         Profiler.enabled = true;
         Application.quitting += OnQuitting;
+
+        // 게임 창에서 Enter → 구간 이름 ("포션" · "보스전") — 보고서가 구간별로 나뉜다
+        StudioPerfMarks.Install();
+        SceneManager.sceneLoaded += OnSceneLoaded;
+    }
+
+    // 첫 씬도 여기로 온다 — 구간은 늘 찍고, 조사는 시작 조사 뒤에 불러온 씬만 (그 전 씬은 시작 조사가 기준이다)
+    private void OnSceneLoaded(Scene _tScene, LoadSceneMode _eMode)
+    {
+        StudioPerfMarks.MarkScene(_tScene.name);
+        if (m_bStartCensusDone == false || m_bClosed == true || m_iSceneCensus >= MAX_SCENE_CENSUS)
+            return;
+
+        m_strPendingScene = _tScene.name;
+        m_fSceneSettle = 0.0f;
+        m_iSceneFrames = 0;
     }
 
     private void Update()
@@ -125,6 +153,18 @@ public sealed class StudioPerfCapture : MonoBehaviour
         {
             m_fWarmElapsed += Mathf.Min(Time.unscaledDeltaTime, WARMUP_STEP_MAX);
             ++m_iWarmFrames;
+        }
+
+        if (m_strPendingScene != null)
+        {
+            m_fSceneSettle += Mathf.Min(Time.unscaledDeltaTime, WARMUP_STEP_MAX);
+            ++m_iSceneFrames;
+            if (m_fSceneSettle >= SCENE_SETTLE_SECONDS && m_iSceneFrames >= SCENE_SETTLE_MIN_FRAMES)
+            {
+                WriteCensus(StudioPerfCensus.TakeScene(m_strPendingScene, m_fElapsed, null), $"{CENSUS_SCENE_PREFIX}{m_iSceneCensus:D2}.json");
+                ++m_iSceneCensus;
+                m_strPendingScene = null;
+            }
         }
 
         if (m_bStartCensusDone == false && m_fWarmElapsed >= m_fWarmup && m_iWarmFrames >= WARMUP_MIN_FRAMES)
@@ -178,6 +218,7 @@ public sealed class StudioPerfCapture : MonoBehaviour
     private void OnDestroy()
     {
         Application.quitting -= OnQuitting;
+        SceneManager.sceneLoaded -= OnSceneLoaded;
     }
 
     private void WriteCensus(PerfCensus _refCensus, string _strFile)

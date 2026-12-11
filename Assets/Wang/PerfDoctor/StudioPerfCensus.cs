@@ -82,17 +82,22 @@ public sealed class PerfCensus
             StudioPerfCensus
 기능 : 메모리 조사 한 장을 만든다 — 플레이어(StudioPerfCapture)와 에디터 바로 진단(StudioPerfLive)이 같이 쓴다
        조사하는 프레임은 프로파일러 마커 StudioPerf.Census 로 감싸 분석에서 뺀다 (조사 자체가 할당 · 끊김을 만든다)
+       씬을 불러온 뒤의 조사(TakeScene)는 StudioPerf.SceneCensus 로 감싼다 — 측정 도구 몫으로 빠지되 '끝 조사'로 세지 않는다
+       씬 조사가 있으면 '판 도중' 비교는 마지막 씬 조사부터 한다 (타이틀 → 게임 씬 로딩을 누수로 잘못 보지 않게)
  *///////////////////////////////////////////
 
 public static class StudioPerfCensus
 {
     public const string MARKER_NAME = "StudioPerf.Census";
+    public const string SCENE_MARKER_NAME = "StudioPerf.SceneCensus";
+    public const string SCENE_LABEL_PREFIX = "scene:";
     private const int TOP_ASSETS_PER_TYPE = 40;
     private const int TOP_OBJECT_NAMES = 60;
     private const string CLONE_SUFFIX = "(Clone)";
     private const string INSTANCE_SUFFIX = " (Instance)";
 
     private static readonly ProfilerMarker m_tMarker = new ProfilerMarker(MARKER_NAME);
+    private static readonly ProfilerMarker m_tSceneMarker = new ProfilerMarker(SCENE_MARKER_NAME);
 
     private static readonly Type[] m_arrAssetType =
     {
@@ -109,7 +114,18 @@ public static class StudioPerfCensus
     // _funcKeep 이 null 이면 모두 센다 (플레이어). 에디터는 에디터 자신의 리소스를 거른다
     public static PerfCensus Take(string _strLabel, float _fSeconds, Predicate<Object> _funcKeep)
     {
-        using (m_tMarker.Auto())
+        return TakeWith(m_tMarker, _strLabel, _fSeconds, _funcKeep);
+    }
+
+    // 씬을 불러오고 자리 잡은 뒤 — Label 은 "scene:<씬 이름>"
+    public static PerfCensus TakeScene(string _strScene, float _fSeconds, Predicate<Object> _funcKeep)
+    {
+        return TakeWith(m_tSceneMarker, SCENE_LABEL_PREFIX + _strScene, _fSeconds, _funcKeep);
+    }
+
+    private static PerfCensus TakeWith(ProfilerMarker _tMarker, string _strLabel, float _fSeconds, Predicate<Object> _funcKeep)
+    {
+        using (_tMarker.Auto())
         {
             PerfCensus refCensus = new PerfCensus
             {

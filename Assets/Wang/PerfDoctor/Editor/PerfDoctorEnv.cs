@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -24,6 +24,9 @@ public static class PerfDoctorEnv
     private const int DEFAULT_TARGET_FPS = 60;
 
     private static bool m_bBusy = false;
+
+    // 에이전트 · 요청 파일로 돌릴 때는 끝나고 브라우저 · 창을 띄우지 않는다
+    public static bool Quiet = false;
 
     public static bool HasBot => false;
     public static string ProjectDir => Path.GetFullPath(Path.Combine(Application.dataPath, ".."));

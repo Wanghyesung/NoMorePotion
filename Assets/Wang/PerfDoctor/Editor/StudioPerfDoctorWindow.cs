@@ -6,7 +6,11 @@ using UnityEngine;
 /*///////////////////////////////////////////
             StudioPerfDoctorWindow
 기능 : 성능 진단 창 (메뉴는 PerfDoctorEnv) — 버튼 하나로 진단을 돌리고 결과를 바로 그린다
-       위: 방식(빌드로 정확하게 · 에디터에서 바로) · 측정 초 · [진단 시작]
+       위: 방식(빌드로 정확하게 · 에디터에서 바로) · 측정 초 · [진단 시작] · 기록 중이면 '구간' 칸 (StudioPerfMarks)
+       구간 표시가 있으면 구간별 표와 프레임 그래프의 세로선으로 보인다
+       빌드 진단의 플레이: 직접 · 직접 + 녹화 · 녹화 재생(사람 없이) — StudioPerfReplay
+       'Claude 에게 맡기기': 심화 분석 → 해결 PR → PR 댓글 반영 (StudioPerfAgentBridge → Tools/PerfDoctor/perf-agent.ps1 → Claude Code)
+       '자동 개선': 결과에 나온 에셋의 반입 설정(크기 · 압축 · Read/Write · 밉맵 · 소리 Load Type)을 골라 적용 · 되돌리기 (StudioPerfAutoFix)
        아래: 숫자 타일 · 프레임 시간(범주별 쌓은 막대) · GC 할당 · 메모리 그래프 · 진단(무엇이 문제 · 왜 · 어떻게) · 스크립트 줄/에셋 바로 열기
        같은 내용의 HTML 보고서(perf-doctor-*.html)를 브라우저로도 연다
  *///////////////////////////////////////////
@@ -17,11 +21,14 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
     private const string PREF_SECONDS = "StudioPerfDoctor.Seconds";
     private const string PREF_CALLSTACKS = "StudioPerfDoctor.Callstacks";
     private const string PREF_HTML = "StudioPerfDoctor.OpenHtml";
+    private const string PREF_PLAY = "StudioPerfDoctor.Play";
+    private static readonly string[] m_arrPlay = { "직접 플레이", "직접 플레이 + 녹화", "녹화 재생 (사람 없이)" };
     private const float CHART_HEIGHT = 150.0f;
     private const float MINI_HEIGHT = 80.0f;
     private const float TILE_HEIGHT = 54.0f;
     private const float TILE_MIN_WIDTH = 120.0f;
     private const int TOP_ROWS = 6;
+    private const string MARK_CONTROL = "StudioPerfDoctor.Mark";
 
     private static readonly int ZTestId = Shader.PropertyToID("_ZTest");
     private static readonly int CullId = Shader.PropertyToID("_Cull");
@@ -48,6 +55,21 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
     private GUIStyle m_refTileValue = null;
     private GUIStyle m_refCode = null;
     private float m_fFrameMax = 1.0f;
+    private string m_strMark = "";
+    private List<PerfFixItem> m_listFix = new List<PerfFixItem>();
+    private bool m_bFixScanned = false;
+    private bool m_bFixScanning = false;
+    private bool m_bFixOpen = true;
+    private const int FIX_ROWS = 40;
+    private int m_iPlay = 0;
+    private string m_strFixItems = "";
+    private Vector2 m_vAnalysis = Vector2.zero;
+    private string m_strAnalysisPath = "";
+    private string m_strAnalysisText = "";
+    private double m_dNextToolCheck = 0.0;
+    private string m_strClaude = "";
+    private string m_strGh = "";
+    private string m_strAgentError = "";
 
     public static void Open()
     {
@@ -72,16 +94,29 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         m_iSeconds = EditorPrefs.GetInt(PREF_SECONDS, StudioPerfDoctor.DEFAULT_SECONDS);
         m_bCallstacks = EditorPrefs.GetBool(PREF_CALLSTACKS, true);
         m_bOpenHtml = EditorPrefs.GetBool(PREF_HTML, true);
+        m_iPlay = EditorPrefs.GetInt(PREF_PLAY, 0);
         if (string.IsNullOrEmpty(m_strReportPath) == true || File.Exists(m_strReportPath) == false)
             m_strReportPath = StudioPerfDoctor.LatestReport();
 
         Load(m_strReportPath);
     }
 
+    private double m_dNextAgentRepaint = 0.0;
+
     private void Update()
     {
         if (StudioPerfLive.State != StudioPerfLive.eState.Idle || IsJobBusy() == true)
+        {
             Repaint();
+            return;
+        }
+
+        // 에이전트 상태 파일 · 분석 결과가 바뀌는 것을 1초마다 본다
+        if (EditorApplication.timeSinceStartup >= m_dNextAgentRepaint)
+        {
+            m_dNextAgentRepaint = EditorApplication.timeSinceStartup + 1.0;
+            Repaint();
+        }
     }
 
     private void Load(string _strPath)
@@ -105,6 +140,8 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         }
 
         m_refReport = refReport;
+        m_bFixScanned = false;
+        m_listFix.Clear();
         m_hashOpen.Add(0);
         m_fFrameMax = Mathf.Max(refReport.TargetMs * 2.0f, refReport.Stats.FrameP99Ms * 1.15f);
         Repaint();
@@ -119,6 +156,9 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         {
             DrawHeader();
             DrawTiles();
+            DrawSegments();
+            DrawAgent();
+            DrawAutoFix();
             DrawFrameChart();
             DrawGcChart();
             DrawMemoryCharts();
@@ -150,7 +190,7 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         }
 
         EditorGUILayout.BeginHorizontal();
-        int iSeconds = EditorGUILayout.IntSlider("측정 초", m_iSeconds, 8, 120);
+        int iSeconds = EditorGUILayout.IntSlider("측정 초", m_iSeconds, 8, StudioPerfDoctor.MAX_SECONDS);
         if (iSeconds != m_iSeconds)
         {
             m_iSeconds = iSeconds;
@@ -177,6 +217,22 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         }
 
         EditorGUILayout.EndHorizontal();
+        if (m_iMode == 0)
+        {
+            int iPlay = GUILayout.Toolbar(m_iPlay, m_arrPlay, EditorStyles.miniButton);
+            if (iPlay != m_iPlay)
+            {
+                m_iPlay = iPlay;
+                EditorPrefs.SetInt(PREF_PLAY, m_iPlay);
+            }
+
+            string strReplay = StudioPerfDoctor.LatestReplay();
+            PerfReplayInfo refReplay = strReplay.Length > 0 ? StudioPerfReplay.ReadInfo(strReplay) : null;
+            string strReplayText = refReplay != null
+                ? $"녹화: {Path.GetFileNameWithoutExtension(strReplay)} · {refReplay.Seconds:F0}초 · 씬 {refReplay.Scenes.Count}개 · 입력 {refReplay.Events}개 (재생 중엔 키보드 · 마우스를 만지지 않는다)"
+                : "녹화 없음 — '직접 플레이 + 녹화' 로 한 번 플레이하면 그 뒤로는 사람 없이 같은 플레이로 잰다";
+            EditorGUILayout.LabelField(strReplayText, EditorStyles.wordWrappedMiniLabel);
+        }
 
         bool bBusy = IsJobBusy() == true || StudioPerfLive.State != StudioPerfLive.eState.Idle;
         using (new EditorGUI.DisabledScope(bBusy == true))
@@ -189,6 +245,7 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         string strHelp = m_iMode == 0
             ? $"개발 빌드 → {strPlay} → 프로파일러 기록 · 메모리 조사 → 분석 (빌드 포함 약 2~5분, 그동안 에디터가 멈춘다)"
             : $"Play 모드로 들어가 {m_iSeconds}초 동안 기록한다 — 그동안 직접 플레이한다. 에디터라 숫자가 빌드보다 나쁘게 나온다";
+        strHelp += "\n구간 나누기: 기록 중 게임 창에서 Enter → '포션' · '블랙홀' · '보스전' 처럼 지금 하는 일 → Enter. 보고서가 구간별로 나뉜다";
         EditorGUILayout.LabelField(strHelp, EditorStyles.wordWrappedMiniLabel);
 
         if (StudioPerfLive.State == StudioPerfLive.eState.Recording)
@@ -199,6 +256,7 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
                 StudioPerfLive.Cancel();
 
             EditorGUILayout.EndHorizontal();
+            DrawMarkField();
         }
         else if (StudioPerfLive.State == StudioPerfLive.eState.Waiting)
         {
@@ -212,6 +270,30 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
         EditorGUILayout.Space(4.0f);
     }
 
+    // 에디터 기록 중: 여기 적고 Enter(또는 [표시]) — 다음 게임 프레임에 구간 마커가 찍힌다
+    private void DrawMarkField()
+    {
+        Event refEvent = Event.current;
+        bool bEnter = refEvent.type == EventType.KeyDown && (refEvent.keyCode == KeyCode.Return || refEvent.keyCode == KeyCode.KeypadEnter) && GUI.GetNameOfFocusedControl() == MARK_CONTROL;
+        EditorGUILayout.BeginHorizontal();
+        GUI.SetNextControlName(MARK_CONTROL);
+        m_strMark = EditorGUILayout.TextField("구간", m_strMark);
+        bool bClick = GUILayout.Button("표시", GUILayout.Width(60.0f));
+        EditorGUILayout.EndHorizontal();
+        if (bEnter == true || bClick == true)
+        {
+            StudioPerfMarks.Mark(m_strMark);
+            m_strMark = "";
+            if (bEnter == true)
+                refEvent.Use();
+
+            GUI.FocusControl(MARK_CONTROL);
+        }
+
+        string strNow = StudioPerfMarks.Current.Length > 0 ? StudioPerfMarks.Current : "(아직 없음)";
+        EditorGUILayout.LabelField($"지금 구간: {strNow} — 게임 창에서 Enter 로도 적을 수 있다", EditorStyles.miniLabel);
+    }
+
     private void StartDiagnosis()
     {
         if (m_iMode == 1)
@@ -222,7 +304,8 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
 
         int iSeconds = m_iSeconds;
         bool bCallstacks = m_bCallstacks;
-        if (PerfDoctorEnv.Queue(() => StudioPerfDoctor.RunBuild(iSeconds, bCallstacks)) == false)
+        StudioPerfDoctor.ePlay ePlay = (StudioPerfDoctor.ePlay)m_iPlay;
+        if (PerfDoctorEnv.Queue(() => StudioPerfDoctor.RunBuild(iSeconds, bCallstacks, ePlay)) == false)
             EditorUtility.DisplayDialog("성능 진단", "다른 작업(빌드 · 감사 · 진단)이 돌고 있다 — 끝난 뒤 다시 누른다.", "확인");
     }
 
@@ -335,6 +418,278 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
 
     // ───────────── 그래프 ─────────────
 
+    // ───────────── Claude 에게 맡기기 ─────────────
+
+    private void DrawAgent()
+    {
+        EditorGUILayout.Space(8.0f);
+        EditorGUILayout.LabelField("Claude 에게 맡기기 — 심화 분석 → 해결 PR(feat/wang/tool) → PR 댓글 반영 · 재진단", EditorStyles.boldLabel);
+        if (EditorApplication.timeSinceStartup >= m_dNextToolCheck)
+        {
+            m_dNextToolCheck = EditorApplication.timeSinceStartup + 5.0;
+            m_strClaude = StudioPerfAgentBridge.FindClaude();
+            m_strGh = StudioPerfAgentBridge.FindGh();
+        }
+
+        if (m_strClaude.Length == 0)
+            DrawSetup("Claude Code 가 이 PC 에 없다. PowerShell 에 붙여 넣고 실행한 뒤, 새 PowerShell 창에서 claude 를 한 번 실행해 로그인한다.", "irm https://claude.ai/install.ps1 | iex");
+
+        if (m_strGh.Length == 0)
+            DrawSetup("GitHub CLI 가 없다 (해결 PR · 댓글 반영에 필요). 설치 뒤 새 창에서 gh auth login 으로 로그인한다.", "winget install --id GitHub.cli");
+
+        PerfAgentStatus refStatus = StudioPerfAgentBridge.ReadStatus();
+        bool bRunning = StudioPerfAgentBridge.AgentRunning();
+        if (bRunning == true && refStatus != null)
+            EditorGUILayout.HelpBox($"[{refStatus.Mode}] 진행 중 — {refStatus.Message} ({refStatus.Updated})", MessageType.Info);
+        else if (refStatus != null && string.IsNullOrEmpty(refStatus.State) == false)
+        {
+            MessageType eType = refStatus.State == "failed" ? MessageType.Error : MessageType.None;
+            EditorGUILayout.HelpBox($"마지막 [{refStatus.Mode}] {(refStatus.State == "failed" ? "실패" : "끝")} — {refStatus.Message} ({refStatus.Updated})", eType);
+        }
+
+        if (refStatus != null && string.IsNullOrEmpty(refStatus.PrUrl) == false && GUILayout.Button($"PR 열기: {refStatus.PrUrl}", EditorStyles.linkLabel) == true)
+            Application.OpenURL(refStatus.PrUrl);
+
+        if (m_strAgentError.Length > 0)
+            EditorGUILayout.HelpBox(m_strAgentError, MessageType.Warning);
+
+        bool bCanRun = m_strClaude.Length > 0 && bRunning == false;
+        EditorGUILayout.BeginHorizontal();
+        using (new EditorGUI.DisabledScope(bCanRun == false || m_refReport == null))
+        {
+            if (GUILayout.Button("심화 분석", GUILayout.Height(26.0f), GUILayout.Width(120.0f)) == true)
+                m_strAgentError = StudioPerfAgentBridge.StartAgent("analyze", $"-Report \"{Path.GetFullPath(m_strReportPath)}\"");
+        }
+
+        GUILayout.Label("이 결과 + 코드를 Claude 가 읽고 원인 · 고칠 곳 · 예상 효과를 번호 목록으로 쓴다 (코드는 안 바꾼다)", EditorStyles.wordWrappedMiniLabel);
+        EditorGUILayout.EndHorizontal();
+
+        string strAnalysis = StudioPerfAgentBridge.LatestAnalysis();
+        if (strAnalysis.Length > 0)
+        {
+            if (strAnalysis != m_strAnalysisPath || File.GetLastWriteTimeUtc(strAnalysis).Ticks != m_lAnalysisTicks)
+            {
+                m_strAnalysisPath = strAnalysis;
+                m_lAnalysisTicks = File.GetLastWriteTimeUtc(strAnalysis).Ticks;
+                m_strAnalysisText = File.ReadAllText(strAnalysis);
+            }
+
+            EditorGUILayout.BeginHorizontal();
+            EditorGUILayout.LabelField($"심화 분석: {Path.GetFileName(strAnalysis)}", EditorStyles.miniBoldLabel);
+            if (GUILayout.Button("파일로 열기", EditorStyles.miniButton, GUILayout.Width(80.0f)) == true)
+                EditorUtility.OpenWithDefaultApp(strAnalysis);
+
+            EditorGUILayout.EndHorizontal();
+            m_vAnalysis = EditorGUILayout.BeginScrollView(m_vAnalysis, GUILayout.Height(220.0f));
+            EditorGUILayout.LabelField(m_strAnalysisText, m_refWrap);
+            EditorGUILayout.EndScrollView();
+
+            EditorGUILayout.BeginHorizontal();
+            m_strFixItems = EditorGUILayout.TextField(new GUIContent("고칠 번호", "예: 1,3 — 비우면 분석에서 '자동 해결: 가능' 인 것 전부"), m_strFixItems);
+            using (new EditorGUI.DisabledScope(bCanRun == false || m_strGh.Length == 0))
+            {
+                if (GUILayout.Button("해결 → PR 올리기", GUILayout.Height(24.0f), GUILayout.Width(140.0f)) == true && ConfirmFix() == true)
+                    m_strAgentError = StudioPerfAgentBridge.StartAgent("fix", $"-Analysis \"{strAnalysis}\" -Items \"{m_strFixItems.Replace("\"", "")}\"");
+            }
+
+            EditorGUILayout.EndHorizontal();
+        }
+
+        EditorGUILayout.BeginHorizontal();
+        using (new EditorGUI.DisabledScope(bCanRun == false || m_strGh.Length == 0))
+        {
+            if (GUILayout.Button("PR 댓글 지금 확인", EditorStyles.miniButtonLeft, GUILayout.Width(120.0f)) == true)
+                m_strAgentError = StudioPerfAgentBridge.StartAgent("watch", "");
+        }
+
+        bool bWatch = EditorPrefs.GetBool(StudioPerfAgentBridge.PREF_WATCH, false);
+        bool bNewWatch = GUILayout.Toggle(bWatch, "Unity 가 켜져 있으면 5분마다 PR 댓글 확인", EditorStyles.miniButtonMid);
+        if (bNewWatch != bWatch)
+            EditorPrefs.SetBool(StudioPerfAgentBridge.PREF_WATCH, bNewWatch);
+
+        using (new EditorGUI.DisabledScope(bCanRun == false))
+        {
+            if (GUILayout.Button("매일 밤 자동 진단 등록", EditorStyles.miniButtonMid, GUILayout.Width(140.0f)) == true
+                && EditorUtility.DisplayDialog("성능 진단 — 매일 밤 자동", "Windows 작업 스케줄러에 'NoMorePotion PerfDoctor Nightly' 를 등록한다 (매일 03:10).\n그때 녹화 재생으로 진단하고 Claude 가 심화 분석을 Logs/PerfDoctor/agent 에 남긴다. 코드는 바꾸지 않는다.\nPC 가 켜져 있어야 한다.", "등록", "취소") == true)
+                m_strAgentError = StudioPerfAgentBridge.StartAgent("schedule", "");
+        }
+
+        if (GUILayout.Button("기록 폴더", EditorStyles.miniButtonRight, GUILayout.Width(70.0f)) == true)
+            EditorUtility.RevealInFinder(StudioPerfAgentBridge.AgentDir);
+
+        EditorGUILayout.EndHorizontal();
+    }
+
+    private long m_lAnalysisTicks = 0;
+
+    private void DrawSetup(string _strText, string _strCommand)
+    {
+        EditorGUILayout.BeginHorizontal();
+        EditorGUILayout.HelpBox($"{_strText}\n{_strCommand}", MessageType.Warning);
+        if (GUILayout.Button("명령 복사", GUILayout.Width(70.0f), GUILayout.Height(38.0f)) == true)
+            EditorGUIUtility.systemCopyBuffer = _strCommand;
+
+        EditorGUILayout.EndHorizontal();
+    }
+
+    private static bool ConfirmFix()
+    {
+        string strReplay = StudioPerfDoctor.LatestReplay();
+        string strMeasure = strReplay.Length > 0 ? "고치기 전 · 후를 녹화 재생으로 한 번씩 재서 (각 3~6분, 그동안 Unity 가 멈춘다)" : "녹화가 없어 전 · 후 숫자는 재지 않고";
+        return EditorUtility.DisplayDialog("성능 진단 — 해결 → PR",
+            $"Claude 가 새 브랜치(perf/…)를 origin/feat/wang/tool 에서 따서 코드를 고치고,\n{strMeasure} PR 을 feat/wang/tool 로 올린다.\n\n작업 트리에 커밋 안 한 변경이 있으면 시작하지 않는다. 끝나면 원래 브랜치로 돌아온다.\n머지는 직접 한다.",
+            "시작", "취소");
+    }
+
+    // ───────────── 자동 개선 ─────────────
+
+    private void DrawAutoFix()
+    {
+        EditorGUILayout.Space(8.0f);
+        m_bFixOpen = EditorGUILayout.Foldout(m_bFixOpen, "자동 개선 — 반입 설정만 바꾼다 (원본 파일 그대로 · 되돌리기 가능)", true, EditorStyles.foldoutHeader);
+        if (m_bFixOpen == false)
+            return;
+
+        if (m_bFixScanned == false && m_bFixScanning == false)
+        {
+            m_bFixScanning = true;
+            EditorApplication.delayCall += ScanFixes;
+        }
+
+        if (m_bFixScanning == true)
+        {
+            EditorGUILayout.LabelField("고칠 반입 설정을 찾는 중…", EditorStyles.miniLabel);
+            return;
+        }
+
+        string strBackup = StudioPerfAutoFix.LatestBackup();
+        if (m_listFix.Count == 0)
+        {
+            EditorGUILayout.HelpBox("이 결과에서 자동으로 고칠 반입 설정이 없다 (이미 고쳤거나 해당 없음).", MessageType.Info);
+        }
+        else
+        {
+            float fSelMB = 0.0f;
+            int iSel = 0;
+            for (int i = 0; i < m_listFix.Count; ++i)
+            {
+                if (m_listFix[i].Selected == true)
+                {
+                    fSelMB += m_listFix[i].SaveMB;
+                    ++iSel;
+                }
+            }
+
+            for (int i = 0; i < m_listFix.Count && i < FIX_ROWS; ++i)
+            {
+                PerfFixItem refItem = m_listFix[i];
+                EditorGUILayout.BeginHorizontal();
+                refItem.Selected = EditorGUILayout.Toggle(refItem.Selected, GUILayout.Width(18.0f));
+                if (GUILayout.Button(new GUIContent(refItem.Name, refItem.Path), EditorStyles.linkLabel, GUILayout.Width(170.0f)) == true)
+                    OpenLink(refItem.Path, 0);
+
+                GUILayout.Label(refItem.What, GUILayout.Width(220.0f));
+                GUILayout.Label($"−{refItem.SaveMB:F1}MB", GUILayout.Width(70.0f));
+                GUILayout.Label(refItem.Risk, EditorStyles.wordWrappedMiniLabel);
+                EditorGUILayout.EndHorizontal();
+            }
+
+            if (m_listFix.Count > FIX_ROWS)
+                EditorGUILayout.LabelField($"… 외 {m_listFix.Count - FIX_ROWS}개 (큰 순서로 {FIX_ROWS}개만 보인다)", EditorStyles.miniLabel);
+
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("모두 선택", EditorStyles.miniButtonLeft, GUILayout.Width(80.0f)) == true)
+                SetAllFix(true);
+
+            if (GUILayout.Button("선택 해제", EditorStyles.miniButtonRight, GUILayout.Width(80.0f)) == true)
+                SetAllFix(false);
+
+            using (new EditorGUI.DisabledScope(iSel == 0))
+            {
+                if (GUILayout.Button($"선택한 {iSel}개 적용 (약 {fSelMB:F0}MB 줄어듦)", GUILayout.Height(24.0f)) == true)
+                    ApplyFixes(iSel, fSelMB);
+            }
+
+            EditorGUILayout.EndHorizontal();
+        }
+
+        using (new EditorGUI.DisabledScope(string.IsNullOrEmpty(strBackup) == true))
+        {
+            if (GUILayout.Button(string.IsNullOrEmpty(strBackup) == true ? "마지막 적용 되돌리기 (적용한 기록 없음)" : $"마지막 적용 되돌리기 ({Path.GetFileName(strBackup)})", EditorStyles.miniButton) == true
+                && EditorUtility.DisplayDialog("성능 진단 — 되돌리기", "마지막 자동 개선 전의 반입 설정으로 되돌리고 다시 임포트한다.", "되돌리기", "취소") == true)
+            {
+                StudioPerfAutoFix.Revert(strBackup);
+                m_bFixScanned = false;
+            }
+        }
+
+        EditorGUILayout.LabelField("코드 문제(GC · 한꺼번에 생성 · 끊김)는 자동으로 고치지 않는다 — 아래 진단의 줄 링크를 연다. 적용 뒤엔 다시 진단해 숫자를 비교한다.", EditorStyles.wordWrappedMiniLabel);
+    }
+
+    private void ScanFixes()
+    {
+        try
+        {
+            m_listFix = StudioPerfAutoFix.Collect(m_refReport);
+        }
+        finally
+        {
+            m_bFixScanning = false;
+            m_bFixScanned = true;
+            Repaint();
+        }
+    }
+
+    private void SetAllFix(bool _bOn)
+    {
+        for (int i = 0; i < m_listFix.Count; ++i)
+            m_listFix[i].Selected = _bOn;
+    }
+
+    private void ApplyFixes(int _iCount, float _fMB)
+    {
+        if (EditorUtility.DisplayDialog("성능 진단 — 자동 개선", $"반입 설정 {_iCount}건을 바꾸고 그 에셋을 다시 임포트한다 (약 {_fMB:F0}MB 줄어듦).\n큰 텍스처는 임포트에 시간이 걸린다. 적용 전 설정은 남겨 두어 되돌릴 수 있다.", "적용", "취소") == false)
+            return;
+
+        StudioPerfAutoFix.Apply(m_listFix);
+        m_bFixScanned = false;
+        Repaint();
+    }
+
+    // 구간별 표 — 기록 중에 적은 이름부터 다음 이름 앞까지
+    private void DrawSegments()
+    {
+        List<PerfDoctorSegment> listSeg = m_refReport.Segments;
+        if (listSeg == null || listSeg.Count == 0)
+            return;
+
+        float fTarget = m_refReport.TargetMs;
+        SectionTitle($"구간별 — 기록 중에 적은 이름 ({listSeg.Count}개)");
+        EditorGUILayout.BeginHorizontal();
+        GUILayout.Label("구간", EditorStyles.miniBoldLabel, GUILayout.Width(120.0f));
+        GUILayout.Label("시간", EditorStyles.miniBoldLabel, GUILayout.Width(50.0f));
+        GUILayout.Label("보통 · p95 · 최대", EditorStyles.miniBoldLabel, GUILayout.Width(170.0f));
+        GUILayout.Label("끊김", EditorStyles.miniBoldLabel, GUILayout.Width(40.0f));
+        GUILayout.Label("GC/프레임", EditorStyles.miniBoldLabel, GUILayout.Width(70.0f));
+        GUILayout.Label("가장 비싼 곳", EditorStyles.miniBoldLabel);
+        EditorGUILayout.EndHorizontal();
+        for (int i = 0; i < listSeg.Count; ++i)
+        {
+            PerfDoctorSegment refSeg = listSeg[i];
+            Rect tRow = EditorGUILayout.BeginHorizontal();
+            int iLevel = Level(refSeg.P95Ms, fTarget * 1.05f, fTarget * 1.5f);
+            EditorGUI.DrawRect(new Rect(tRow.x, tRow.y + 2.0f, 3.0f, tRow.height - 4.0f), LevelColor(iLevel));
+            GUILayout.Label(refSeg.Label, GUILayout.Width(120.0f));
+            GUILayout.Label($"{refSeg.Seconds:F1}초", GUILayout.Width(50.0f));
+            GUILayout.Label($"{StudioPerfRules.Ms(refSeg.P50Ms)} · {StudioPerfRules.Ms(refSeg.P95Ms)} · {StudioPerfRules.Ms(refSeg.MaxMs)}", GUILayout.Width(170.0f));
+            GUILayout.Label(refSeg.Hitches.ToString(), GUILayout.Width(40.0f));
+            GUILayout.Label(StudioPerfRules.Bytes(refSeg.GcAvgBytes), GUILayout.Width(70.0f));
+            string strTop = refSeg.TopNames.Length > 0 ? $"{refSeg.TopNames[0]} {StudioPerfRules.Ms(refSeg.TopAvgMs[0])}" : "";
+            GUILayout.Label(strTop, m_refWrap);
+            EditorGUILayout.EndHorizontal();
+        }
+    }
+
     private void DrawFrameChart()
     {
         PerfDoctorSeries refSer = m_refReport.Series;
@@ -371,8 +726,13 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
                     if (fMs <= 0.0f)
                         continue;
 
+                    // GL 은 GUI 클립을 따르지 않는다 — 차트 높이를 넘는 막대는 위에서 자른다 (안 자르면 위 칸까지 튀어나온다)
                     float fH = fMs / fMax * tChart.height;
-                    Quad(fX0, tChart.height - fY - fH, fX1, tChart.height - fY, m_arrSeries[Mathf.Min(c, m_arrSeries.Length - 1)]);
+                    float fBottom = tChart.height - fY;
+                    if (fBottom <= 0.0f)
+                        break;
+
+                    Quad(fX0, Mathf.Max(0.0f, fBottom - fH), fX1, fBottom, m_arrSeries[Mathf.Min(c, m_arrSeries.Length - 1)]);
                     fY += fH;
                 }
             }
@@ -384,9 +744,27 @@ public sealed class StudioPerfDoctorWindow : EditorWindow
             GUI.EndClip();
         }
 
+        DrawMarkLines(tChart, iFrames);
         AxisLabel(tChart, fMax, "ms");
         DrawLegend();
         FrameTooltip(tChart, iBuckets);
+    }
+
+    // 구간 표시한 프레임에 세로선 + 이름
+    private void DrawMarkLines(Rect _tChart, int _iFrames)
+    {
+        PerfDoctorSeries refSer = m_refReport.Series;
+        if (refSer.MarkFrames == null || refSer.MarkFrames.Length == 0 || _iFrames <= 0)
+            return;
+
+        Color tColor = EditorGUIUtility.isProSkin == true ? new Color(1.0f, 1.0f, 1.0f, 0.8f) : new Color(0.0f, 0.0f, 0.0f, 0.8f);
+        for (int i = 0; i < refSer.MarkFrames.Length; ++i)
+        {
+            float fX = _tChart.x + _tChart.width * refSer.MarkFrames[i] / _iFrames;
+            EditorGUI.DrawRect(new Rect(fX, _tChart.y, 1.0f, _tChart.height), tColor);
+            string strLabel = i < refSer.MarkLabels.Length ? refSer.MarkLabels[i] : "";
+            GUI.Label(new Rect(fX + 2.0f, _tChart.y + 2.0f, 120.0f, 16.0f), strLabel, EditorStyles.miniLabel);
+        }
     }
 
     private void FrameTooltip(Rect _tChart, int _iBuckets)

@@ -16,7 +16,7 @@ using UnityEngine;
        기준: 게임 중 매 프레임 할당 0 · 목표 프레임(PerfDoctorEnv.TargetMs)
  *///////////////////////////////////////////
 
-public static class StudioPerfRules
+public static partial class StudioPerfRules
 {
     public const string SEV_CRITICAL = "critical";
     public const string SEV_WARNING = "warning";
@@ -113,8 +113,10 @@ public static class StudioPerfRules
     {
         BuildScriptIndex();
         m_hashFile.Clear();
+        m_hashDeps = null;
         AnnotateMarkers(_refReport);
         AnnotateGc(_refReport);
+        AnnotateSpawns(_refReport);
 
         ToolNote(_refReport, _refAnalyzer);
         List<PerfDoctorFinding> listOut = _refReport.Findings;
@@ -125,6 +127,8 @@ public static class StudioPerfRules
         CategoryFindings(_refReport, listOut);
         RenderFinding(_refReport, listOut);
         GrowthFindings(_refReport, listOut);
+        SceneLoadFindings(_refReport, listOut);
+        SpawnFindings(_refReport, listOut);
         AssetFindings(_refReport, listOut);
         MaterialInstanceFinding(_refReport, listOut);
 
@@ -349,13 +353,20 @@ public static class StudioPerfRules
             if (i > 0)
                 refCause.Append(" · ");
 
-            refCause.Append($"{refCauseMarker.Name} {refCauseMarker.HitchCount}번(평균 {Ms(refCauseMarker.AvgMs)})");
+            bool bOwner = string.IsNullOrEmpty(refCauseMarker.Owner) == false && refCauseMarker.Owner != refCauseMarker.Name;
+            refCause.Append($"{refCauseMarker.Name} {refCauseMarker.HitchCount}번(평균 {Ms(refCauseMarker.AvgMs)}){(bOwner == true ? " ← " + refCauseMarker.Owner : "")}");
             string strFix = HitchFix(refCauseMarker.Name);
             if (hashFix.Add(strFix) == true)
                 AppendLine(refFix, $"{refCauseMarker.Name}: {strFix}");
 
             if (StudioPerfAnalyzer.IsScriptMarker(refCauseMarker.Name) == true && TryScript(refCauseMarker.Name, out string strPath, out string strMethod) == true)
                 AddLink(refFind, strPath, MethodLine(strPath, strMethod), refCauseMarker.Name);
+            else if (bOwner == true && TryScript(refCauseMarker.Owner, out string strOwnerPath, out string strOwnerMethod) == true)
+            {
+                // 엔진 마커(Instantiate.Copy 등)면 그것을 부른 게임 코드 줄로 — Instantiate 면 실제 Instantiate 줄까지 찾는다
+                int iLine = refCauseMarker.Name.StartsWith("Instantiate", StringComparison.Ordinal) == true ? FindCallLine(strOwnerPath, strOwnerMethod, m_refInstantiateCall, out _) : 0;
+                AddLink(refFind, strOwnerPath, iLine > 0 ? iLine : MethodLine(strOwnerPath, strOwnerMethod), refCauseMarker.Owner);
+            }
         }
 
         if (iShown == 0)
@@ -581,7 +592,9 @@ public static class StudioPerfRules
 
     private static void GrowthFindings(PerfDoctorReport _refReport, List<PerfDoctorFinding> _listOut)
     {
-        PerfCensus refStart = _refReport.CensusStart;
+        // 씬을 불러왔으면 그 뒤부터 본다 — 씬 로딩분은 SceneLoadFindings 가 따로 낸다
+        PerfCensus refStart = PlayBaseline(_refReport);
+        string strFrom = CensusName(refStart);
         PerfCensus refEnd = _refReport.CensusEnd;
         if (refStart == null || refEnd == null || string.IsNullOrEmpty(refEnd.Label) == true || string.IsNullOrEmpty(refStart.Label) == true)
             return;
@@ -606,10 +619,11 @@ public static class StudioPerfRules
 
         // 프로파일러의 Game Object Count 로 앞 절반 · 뒤 절반을 나눠 본다 — 처음에만 늘고 멈췄으면 풀 채우기 · 화면 위 수일 뿐 누수가 아니다
         PerfDoctorSummary refSum = _refReport.Stats;
-        bool bCounter = refSum.ObjectsEnd > 0;
-        int iFirstHalf = refSum.ObjectsMid - refSum.ObjectsStart;
-        int iSecondHalf = refSum.ObjectsEnd - refSum.ObjectsMid;
-        bool bStillGrowing = bCounter == false || iSecondHalf >= Mathf.Max(10, refSum.ObjectsMid / 20);
+        ObjectsAfterBaseline(_refReport, refStart, out int iObjStart, out int iObjMid, out int iObjEnd);
+        bool bCounter = iObjEnd > 0;
+        int iFirstHalf = iObjMid - iObjStart;
+        int iSecondHalf = iObjEnd - iObjMid;
+        bool bStillGrowing = bCounter == false || iSecondHalf >= Mathf.Max(10, iObjMid / 20);
         string strHalves = bCounter == true ? $" · 앞 절반 {iFirstHalf:+#;-#;0} · 뒤 절반 {iSecondHalf:+#;-#;0}" : "";
         if (_refReport.Growth.Count > 0 && bStillGrowing == false)
         {
@@ -618,20 +632,20 @@ public static class StudioPerfRules
                 Severity = SEV_INFO,
                 Area = "메모리",
                 Title = "오브젝트가 처음에 늘고 멈췄다 (풀 채우기 · 화면 위 수)",
-                Evidence = $"GameObject {refStart.GameObjects} → {refEnd.GameObjects}{strHalves}",
+                Evidence = $"GameObject {strFrom} {refStart.GameObjects} → 끝 {refEnd.GameObjects}{strHalves}",
                 Cause = GrowthNames(_refReport),
                 Fix = "뒤 절반에 더 늘지 않으니 누수는 아니다 — 판 도중 풀이 커진 것이면 풀의 미리 채우기 수를 이만큼으로 올려 판 시작 전에 만든다\n측정 초를 늘려 (60초 이상) 다시 봐도 멈춰 있는지 확인한다",
                 Impact = 0.0f,
             });
         }
-        else if (_refReport.Growth.Count > 0 || (bCounter == true && iSecondHalf >= 20 && refSum.ObjectsEnd - refSum.ObjectsStart >= 30))
+        else if (_refReport.Growth.Count > 0 || (bCounter == true && iSecondHalf >= 20 && iObjEnd - iObjStart >= 30))
         {
             _listOut.Add(new PerfDoctorFinding
             {
                 Severity = iGoGrowth >= 500 ? SEV_CRITICAL : SEV_WARNING,
                 Area = "메모리",
                 Title = "오브젝트 수가 계속 늘어난다 (안 지우거나 풀이 없다)",
-                Evidence = $"GameObject {refStart.GameObjects} → {refEnd.GameObjects} ({_refReport.Seconds:F0}초 동안 {iGoGrowth:+#;-#;0}){strHalves} {(iMinStart > 0 ? $"· 시작 때 {iMinStart}개 미만인 이름은 0 으로 셌다" : "")}",
+                Evidence = $"GameObject {strFrom} {refStart.GameObjects} → 끝 {refEnd.GameObjects} ({iGoGrowth:+#;-#;0}){strHalves} {(iMinStart > 0 ? $"· 시작 때 {iMinStart}개 미만인 이름은 0 으로 셌다" : "")}",
                 Cause = _refReport.Growth.Count > 0 ? GrowthNames(_refReport) : "이름별로는 고르게 늘었다 — 아래 '늘어난 오브젝트' 표 참고",
                 Fix = "Instantiate 한 것을 Destroy 하지 않거나, 비활성으로 두고 다시 새로 만든다\n자주 생기는 것(탄 · 이펙트 · 적 · 텍스트)은 풀에서 꺼내고 다 쓰면 풀로 돌려준다 — 풀 API 를 거치지 않고 SetActive(false) 만 하면 풀이 다시 쓰지 못한다\n판이 끝날 때 남은 것을 한 번에 정리한다",
                 Impact = iGoGrowth,
@@ -647,7 +661,7 @@ public static class StudioPerfRules
                 Severity = bCollected == true && fHeapGrowMB >= 20.0f ? SEV_CRITICAL : SEV_WARNING,
                 Area = "메모리",
                 Title = bCollected == true ? "GC 가 돌아도 관리 힙이 줄지 않는다 (누수 의심)" : "관리 힙이 계속 커진다",
-                Evidence = $"관리 힙 {refStart.MonoUsedBytes / MB:F1}MB → {refEnd.MonoUsedBytes / MB:F1}MB (+{fHeapGrowMB:F1}MB) · GC.Collect {_refReport.Stats.GcCollects}번",
+                Evidence = $"관리 힙 {strFrom} {refStart.MonoUsedBytes / MB:F1}MB → 끝 {refEnd.MonoUsedBytes / MB:F1}MB (+{fHeapGrowMB:F1}MB) · GC.Collect {_refReport.Stats.GcCollects}번",
                 Cause = bCollected == true ? "치우지 못하는 참조가 쌓인다 — static 목록 · 해제 안 한 구독(R3 Subscribe 에 AddTo 없음) · 캐시가 계속 커짐" : "매 프레임 할당이 쌓여 아직 수거 전이다 (위 GC 진단과 같은 원인)",
                 Fix = "static 컬렉션 · 이벤트 구독의 해제 짝을 확인 (구독은 AddTo(this) 또는 OnDisable 에서 Dispose)\n오래 돌려 보려면 진단 창에서 측정 초를 늘린다\n정확한 객체는 Memory Profiler 패키지로 스냅샷 두 장(처음 · 나중)을 찍어 Compare",
                 Impact = fHeapGrowMB,
@@ -669,19 +683,40 @@ public static class StudioPerfRules
                 Impact = 0.0f,
             });
         }
-        else if (fTotalGrowMB >= 50.0f)
+        else
         {
-            _listOut.Add(new PerfDoctorFinding
-            {
-                Severity = SEV_WARNING,
-                Area = "메모리",
-                Title = "전체 메모리가 판 도중에 크게 늘었다",
-                Evidence = $"{refStart.TotalAllocatedBytes / MB:F0}MB → {refEnd.TotalAllocatedBytes / MB:F0}MB (+{fTotalGrowMB:F0}MB)",
-                Cause = "플레이 중 새로 올라온 에셋(텍스처 · 메시 · 소리)이나 계속 늘어나는 오브젝트",
-                Fix = "판 시작 전에 필요한 것을 다 올리고, 판 도중엔 새로 읽지 않는다\n아래 '메모리 상위 에셋' 표에서 시작/끝을 비교한다",
-                Impact = fTotalGrowMB / 10.0f,
-            });
+            MidPlayFinding(_refReport, _listOut);
         }
+    }
+
+    // 오브젝트 수의 앞 절반 · 뒤 절반 — 씬을 불러왔으면 마지막 '씬 …' 구간부터 (프로파일러 Game Object Count)
+    private static void ObjectsAfterBaseline(PerfDoctorReport _refReport, PerfCensus _refBase, out int _iStart, out int _iMid, out int _iEnd)
+    {
+        PerfDoctorSummary refSum = _refReport.Stats;
+        _iStart = refSum.ObjectsStart;
+        _iMid = refSum.ObjectsMid;
+        _iEnd = refSum.ObjectsEnd;
+        float[] arrCount = _refReport.Series.GameObjects;
+        string[] arrLabel = _refReport.Series.MarkLabels;
+        if (_refBase == _refReport.CensusStart || arrCount == null || arrCount.Length == 0 || arrLabel == null)
+            return;
+
+        int iFrom = -1;
+        for (int i = arrLabel.Length - 1; i >= 0; --i)
+        {
+            if (arrLabel[i].StartsWith(StudioPerfMarks.SCENE_MARK_PREFIX, StringComparison.Ordinal) == true && i < _refReport.Series.MarkFrames.Length)
+            {
+                iFrom = _refReport.Series.MarkFrames[i];
+                break;
+            }
+        }
+
+        if (iFrom < 0 || iFrom >= arrCount.Length - 2)
+            return;
+
+        _iStart = _refBase.GameObjects;
+        _iMid = (int)arrCount[(iFrom + arrCount.Length) / 2];
+        _iEnd = (int)arrCount[arrCount.Length - 1];
     }
 
     private static string GrowthNames(PerfDoctorReport _refReport)

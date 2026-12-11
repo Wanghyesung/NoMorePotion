@@ -84,7 +84,7 @@ namespace Enzeun.Runtime
                 return 0;
             }
 
-            int seed = fixedSeed != 0 ? fixedSeed : System.Guid.NewGuid().GetHashCode();
+            int seed = fixedSeed != 0 ? fixedSeed : CommandLineSeed();
 
             // 0 은 "정해지지 않음"으로 쓰는 값과 헷갈리지 않도록 피합니다.
             if (seed == 0)
@@ -98,6 +98,21 @@ namespace Enzeun.Runtime
 
             PhotonNetwork.CurrentRoom.SetCustomProperties(new Hashtable { { RoomKey, seed } });
             return seed;
+        }
+
+        // 실행 인자 -worldSeed N 이 있으면 그 값을 씁니다. (성능 진단 녹화 · 재생이 매번 같은 배치로 재기 위함) 없으면 무작위입니다.
+        private static int CommandLineSeed()
+        {
+            string[] args = System.Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (args[i] == "-worldSeed" && int.TryParse(args[i + 1], out int value) && value != 0)
+                {
+                    return value;
+                }
+            }
+
+            return System.Guid.NewGuid().GetHashCode();
         }
         #endregion
     }
